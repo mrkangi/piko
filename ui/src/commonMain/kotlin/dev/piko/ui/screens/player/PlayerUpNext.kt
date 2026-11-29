@@ -36,25 +36,19 @@ import dev.piko.ui.screens.drive.posterTileColumns
 /**
  * 播放详情页的后续视频。
  *
- * 以当前视频为起点，先排本分区的后续条目，再排同目录的其他分区，最后回卷到本分区之前的条目。
- * 同一内容的多个版本只留一个：优先沿用当前版本，没有就取主版本。这样推荐列表不会从目录第一项
- * 重新开始，也不会被 HDR、720p 这类同集版本占满。
+ * 按播放列表本身的顺序，从当前视频之后继续，到末尾回卷到它之前的条目。不能把其他分区单独抽出来
+ * 从头排：目录里若放的是若干部各自成区的独立影片，当前在第五部时列表会莫名其妙从第一部重新开始。
+ * 同一内容的多个版本只留一个：优先沿用当前版本，没有就取主版本。
  */
 fun upNextEntries(playlist: List<PlaylistEntry>, currentFileId: String): List<PlaylistEntry> {
     if (playlist.isEmpty()) return emptyList()
     val current = playlist.firstOrNull { it.fileId == currentFileId }
-    val groups = playlist
-        .groupBy { it.groupKey }
-        .values
-        .map { group -> preferredVersion(group, current?.versionLabel) }
-    if (current == null) return groups
-    val sameSection = groups.filter { it.sectionKey == current.sectionKey }
-    val currentIndex = sameSection.indexOfFirst { it.groupKey == current.groupKey }
+    val groupsByKey = playlist.groupBy { it.groupKey }
+    val groupOrder = groupsByKey.keys.toList()
+    val groups = groupsByKey.values.map { preferredVersion(it, current?.versionLabel) }
+    val currentIndex = current?.let { groupOrder.indexOf(it.groupKey) } ?: -1
     if (currentIndex < 0) return groups
-
-    return sameSection.drop(currentIndex + 1) +
-        groups.filter { it.sectionKey != current.sectionKey } +
-        sameSection.take(currentIndex)
+    return groups.drop(currentIndex + 1) + groups.take(currentIndex)
 }
 
 /** 推荐网格的列数：跟随网盘海报墙的小/中/大尺寸设置，而不是另用一套固定卡宽。 */

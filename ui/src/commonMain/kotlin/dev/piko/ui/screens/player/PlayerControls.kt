@@ -1376,7 +1376,8 @@ private fun PlayerChipButton(
  * 不用 Material 的 Slider：换手柄与轨道的重载两端没有交集（Android 的 1.5.0-alpha28 与桌面的
  * 1.12.0-alpha03 各缺一半），手柄固定是 44dp 高的竖条，配不了细轨道。手势自己接：按下不立刻跳，
  * 拖动期间只预览目标，松手才 seek，网络流每次 seek 都要重开 range 请求，跟手 seek 会连续打断缓冲。
- * [relativeTouchScrub] 让触屏从按下处开始按位移进退，而不是把轨道当作绝对位置；鼠标与轻点仍按绝对位置。
+ * [relativeTouchScrub] 让触屏从按下处开始按位移进退，拖动距离与轨道上的进度移动一一对应；
+ * 鼠标与轻点仍按绝对位置。
  * 读屏的进度与「设置进度」动作也自己补上。桌面上鼠标悬停在轨道上时，指针上方显示该处的时间。
  */
 @Composable
@@ -1397,7 +1398,7 @@ internal fun PlayerSeekBar(
     /** 控制层是否展开。收起时轨道更细、更淡，让进度让回画面。 */
     emphasized: Boolean = true,
     /**
-     * 触屏按住轨道后横向拖动时，以按下时的进度为起点按位移进退，划满轨道走 [SEEK_FULL_WIDTH_MILLIS]。
+     * 触屏按住轨道后横向拖动时，以按下时的进度为起点按位移进退，划过轨道的比例就是进度前进的比例。
      * 鼠标不受影响，照旧拖到哪跳到哪；轻点松手也仍跳到点下的位置。信息流的切片进度条保持绝对拖动。
      */
     relativeTouchScrub: Boolean = false,
@@ -1533,7 +1534,6 @@ internal fun PlayerSeekBar(
                                         baseMillis = baseMillis,
                                         deltaX = deltaX,
                                         trackWidthPx = trackWidthPx,
-                                        spanMillis = SEEK_FULL_WIDTH_MILLIS,
                                         durationMillis = currentDurationMillis,
                                     )
                                 } else {
@@ -1716,16 +1716,16 @@ private fun SeekPreviewBubble(
 private fun seekFractionAt(x: Float, width: Float, inset: Float): Float =
     ((x - inset) / (width - 2 * inset).coerceAtLeast(1f)).coerceIn(0f, 1f)
 
-/** 触屏在进度条上横滑的落点：从按下时的进度起算，划满整条轨道等于 [spanMillis]。 */
+/** 触屏在进度条上横滑的落点：从按下时的进度起算，手指划过轨道的比例就是进度前进的比例。 */
 internal fun relativeSeekTargetMillis(
     baseMillis: Long,
     deltaX: Float,
     trackWidthPx: Float,
-    spanMillis: Long,
     durationMillis: Long,
 ): Long {
-    val deltaMillis = (deltaX / trackWidthPx.coerceAtLeast(1f) * spanMillis.toFloat()).toLong()
-    return (baseMillis + deltaMillis).coerceIn(0L, durationMillis.coerceAtLeast(0L))
+    val duration = durationMillis.coerceAtLeast(0L)
+    val deltaMillis = (deltaX / trackWidthPx.coerceAtLeast(1f) * duration.toFloat()).toLong()
+    return (baseMillis + deltaMillis).coerceIn(0L, duration)
 }
 
 private class SeekTrackColors(val active: Color, val inactive: Color, val buffered: Color)

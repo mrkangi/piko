@@ -62,6 +62,20 @@ class PlayerUpNextTest {
         )
     }
 
+    @Test
+    fun unrelatedWorksContinueAfterTheCurrentInsteadOfRestartingFromTheFirst() {
+        val playlist = listOf(
+            entry("m1", section = "movie-1", group = "g1"),
+            entry("m2", section = "movie-2", group = "g2"),
+            entry("m3", section = "movie-3", group = "g3"),
+        )
+
+        assertEquals(
+            listOf("m3", "m1"),
+            upNextEntries(playlist, "m2").map { it.fileId },
+        )
+    }
+
     private fun entry(
         id: String,
         section: String,
