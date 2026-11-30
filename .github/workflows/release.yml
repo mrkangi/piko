@@ -59,8 +59,8 @@ jobs:
         env:
           TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
         run: |
-          if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            echo "Release tags must use vMAJOR.MINOR.PATCH format."
+          if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tags must use vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-<suffix> format."
             exit 1
           fi
           major=$((10#${BASH_REMATCH[1]}))
@@ -531,7 +531,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.name }}
         run: |
           git fetch origin main --depth=1 || true
-          python3 .github/scripts/render-changelog.py --version "$VERSION" \
+          python3 .github/scripts/render-changelog.py --version "$VERSION" --repo "$GITHUB_REPOSITORY" \
             --template .github/release-notes.md --out-release-notes release-notes.md \
             --out-notes-json localized-notes.json
 
@@ -612,7 +612,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           draft: true
-          name: ${{ github.ref_name }}
+          name: ${{ github.repository == 'NihilDigit/piko' && github.ref_name || format('Piko Fork {0}', github.ref_name) }}
           body_path: release-notes.md
           overwrite_files: true
           files: dist/*

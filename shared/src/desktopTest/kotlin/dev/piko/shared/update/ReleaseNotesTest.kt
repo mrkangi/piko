@@ -54,14 +54,14 @@ class ReleaseNotesTest {
 
     @Test
     fun rendererIncludesAllLanguages() = testRenderer("2.0.0", markdown) { text, bundle ->
-        assertEquals(localized.getValue("zh-Hans") + "\n\n## 下载\nDownload 2.0.0\n", text)
+        assertEquals(localized.getValue("zh-Hans") + "\n\n## 下载\nDownload 2.0.0 from NihilDigit/piko\n", text)
         assertEquals(localized.getValue("zh-Hans"), bundle.getValue("body").jsonPrimitive.content)
         assertEquals(localized, bundle.getValue("localized_notes").jsonObject.mapValues { it.value.jsonPrimitive.content })
     }
 
     @Test
     fun rendererMissingChangelogNeverFailsRelease() = testRenderer("9.9.9", null) { text, bundle ->
-        assertEquals("## 下载\nDownload 9.9.9\n", text)
+        assertEquals("## 下载\nDownload 9.9.9 from NihilDigit/piko\n", text)
         assertEquals("", bundle.getValue("body").jsonPrimitive.content)
         assertTrue(bundle.getValue("localized_notes").jsonObject.isEmpty())
     }
@@ -96,7 +96,7 @@ class ReleaseNotesTest {
         } ?: error("Python 3 is required to test the release renderer")
         val dir = Files.createTempDirectory("piko-changelog-test").toFile()
         try {
-            File(dir, "template.md").writeText("## 下载\nDownload {{version}}\n")
+            File(dir, "template.md").writeText("## 下载\nDownload {{version}} from {{repo}}\n")
             if (changelog != null) File(dir, ".github/changelogs/$version.md").apply { parentFile.mkdirs(); writeText(changelog) }
             val command = listOf(python, script.path, "--version", version,
                 "--template", "template.md", "--out-release-notes", "release-notes.md",

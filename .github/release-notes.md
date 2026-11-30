@@ -2,16 +2,16 @@
 
 | 设备 | 下载 |
 |---|---|
-| Android 手机、平板（绝大多数设备） | [piko-{{version}}-arm64-v8a.apk](https://github.com/NihilDigit/piko/releases/download/v{{version}}/piko-{{version}}-arm64-v8a.apk) |
-| Android，不确定设备架构 | [piko-{{version}}-universal.apk](https://github.com/NihilDigit/piko/releases/download/v{{version}}/piko-{{version}}-universal.apk) |
-| Android，旧款 32 位设备 | [piko-{{version}}-armeabi-v7a.apk](https://github.com/NihilDigit/piko/releases/download/v{{version}}/piko-{{version}}-armeabi-v7a.apk) |
-| Android 模拟器、x86 设备 | [piko-{{version}}-x86_64.apk](https://github.com/NihilDigit/piko/releases/download/v{{version}}/piko-{{version}}-x86_64.apk) |
-| Windows 电脑（Intel、AMD 处理器） | [piko-windows-x64-{{version}}.msi](https://github.com/NihilDigit/piko/releases/download/v{{version}}/piko-windows-x64-{{version}}.msi) |
-| Windows on ARM（Windows 11，骁龙等 ARM 处理器） | [piko-windows-arm64-{{version}}.msi](https://github.com/NihilDigit/piko/releases/download/v{{version}}/piko-windows-arm64-{{version}}.msi) |
-| Windows 电脑，便携版 | [piko-windows-x64-{{version}}.7z](https://github.com/NihilDigit/piko/releases/download/v{{version}}/piko-windows-x64-{{version}}.7z) |
-| Windows on ARM，便携版 | [piko-windows-arm64-{{version}}.7z](https://github.com/NihilDigit/piko/releases/download/v{{version}}/piko-windows-arm64-{{version}}.7z) |
-| Mac（Apple 芯片，实验性） | [piko-macos-arm64-{{version}}.dmg](https://github.com/NihilDigit/piko/releases/download/v{{version}}/piko-macos-arm64-{{version}}.dmg) |
-| Linux（x64，实验性） | [piko-linux-x64-{{version}}.AppImage](https://github.com/NihilDigit/piko/releases/download/v{{version}}/piko-linux-x64-{{version}}.AppImage) |
+| Android 手机、平板（绝大多数设备） | [piko-{{version}}-arm64-v8a.apk](https://github.com/{{repo}}/releases/download/v{{version}}/piko-{{version}}-arm64-v8a.apk) |
+| Android，不确定设备架构 | [piko-{{version}}-universal.apk](https://github.com/{{repo}}/releases/download/v{{version}}/piko-{{version}}-universal.apk) |
+| Android，旧款 32 位设备 | [piko-{{version}}-armeabi-v7a.apk](https://github.com/{{repo}}/releases/download/v{{version}}/piko-{{version}}-armeabi-v7a.apk) |
+| Android 模拟器、x86 设备 | [piko-{{version}}-x86_64.apk](https://github.com/{{repo}}/releases/download/v{{version}}/piko-{{version}}-x86_64.apk) |
+| Windows 电脑（Intel、AMD 处理器） | [piko-windows-x64-{{version}}.msi](https://github.com/{{repo}}/releases/download/v{{version}}/piko-windows-x64-{{version}}.msi) |
+| Windows on ARM（Windows 11，骁龙等 ARM 处理器） | [piko-windows-arm64-{{version}}.msi](https://github.com/{{repo}}/releases/download/v{{version}}/piko-windows-arm64-{{version}}.msi) |
+| Windows 电脑，便携版 | [piko-windows-x64-{{version}}.7z](https://github.com/{{repo}}/releases/download/v{{version}}/piko-windows-x64-{{version}}.7z) |
+| Windows on ARM，便携版 | [piko-windows-arm64-{{version}}.7z](https://github.com/{{repo}}/releases/download/v{{version}}/piko-windows-arm64-{{version}}.7z) |
+| Mac（Apple 芯片，实验性） | [piko-macos-arm64-{{version}}.dmg](https://github.com/{{repo}}/releases/download/v{{version}}/piko-macos-arm64-{{version}}.dmg) |
+| Linux（x64，实验性） | [piko-linux-x64-{{version}}.AppImage](https://github.com/{{repo}}/releases/download/v{{version}}/piko-linux-x64-{{version}}.AppImage) |
 
 `.msi` 安装至当前用户目录，无需管理员权限，支持应用内更新。`.7z` 为便携版，解压后运行 `Piko.exe`，支持应用内更新。Windows 11 可在资源管理器中直接解压，Windows 10 可用 [NanaZip](https://apps.microsoft.com/detail/9n8g7tscl18r) 或 7-Zip 解压。
 
@@ -28,9 +28,9 @@ Linux 版为实验性版本，需 glibc 2.38 及以上（Ubuntu 24.04、Debian 1
 附件均由 GitHub Actions 基于本 tag 构建，APK 经过签名。
 
 - 校验和：`SHA256SUMS.txt`
-- 构建来源：`gh attestation verify <文件> --repo NihilDigit/piko`
+- 构建来源：`gh attestation verify <文件> --repo {{repo}}`
 - SLSA Build L3：`multiple.intoto.jsonl`
 
   ```
-  slsa-verifier verify-artifact <文件> --provenance-path multiple.intoto.jsonl --source-uri github.com/NihilDigit/piko
+  slsa-verifier verify-artifact <文件> --provenance-path multiple.intoto.jsonl --source-uri github.com/{{repo}}
   ```
