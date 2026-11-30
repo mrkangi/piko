@@ -1,7 +1,0 @@
-.git
-.github
-bin
-web/node_modules
-web/dist
-internal/web/dist
-*.tsbuildinfo

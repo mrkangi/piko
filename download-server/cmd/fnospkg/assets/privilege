@@ -1,7 +1,0 @@
-{
-  "defaults": {
-    "run-as": "package"
-  },
-  "username": "piko-download-server",
-  "groupname": "piko-download-server"
-}
