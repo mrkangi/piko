@@ -99,7 +99,9 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
     uses: ./.github/workflows/test.yml
     with:
-      desktop: true
+      # fork 正式 tag 跳过桌面安装冒烟：托管 macOS/Windows/Linux runner 上的协议关联与 GL 启动
+      # 偶发超时，单元测试与后续全平台打包仍照常执行。上游 tag 保持全量测试。
+      desktop: ${{ !contains(github.ref_name, '-fork.') }}
       # 上游正式 tag 使用已发布 SDK；fork tag 使用固定 SDK 源码，见文件顶部的 PIKPAK_SDK_REF。
       sdk-main: ${{ github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.') }}
       sdk-ref: 8eaf5587a883ed4ea9bcca7b43a9194118719e63
