@@ -203,6 +203,7 @@ jobs:
       # Gradle 把 ORG_GRADLE_PROJECT_ 前缀的环境变量读作项目属性；带了它才是发布构建，见 build.gradle.kts
       ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.package }}
       ORG_GRADLE_PROJECT_pikoAppVersion: ${{ needs.version.outputs.name }}
+      ORG_GRADLE_PROJECT_pikoUpdateVersion: ${{ needs.version.outputs.name }}
       VERSION: ${{ needs.version.outputs.name }}
       SIGNING_POLICY: ${{ github.event_name == 'workflow_dispatch' && 'test-signing' || 'release-signing' }}
     steps:
@@ -311,7 +312,17 @@ jobs:
           if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
             .\gradlew.bat :desktopApp:packageReleaseMsi --stacktrace "-PpikoSignedAppImage=$env:RUNNER_TEMP/signed-image/Piko"
           } else {
-            .\gradlew.bat :desktopApp:packageReleaseMsi :desktopApp:packageReleaseUpdate --stacktrace "-PpikoSignedAppImage=$env:RUNNER_TEMP/signed-image/Piko" "-PpikoUpdateBases=$env:RUNNER_TEMP/update-bases" "-PpikoUpdateRetired=$env:RUNNER_TEMP/update-retired"
+            $gradleArgs = @(
+              "-PpikoSignedAppImage=$env:RUNNER_TEMP/signed-image/Piko"
+            )
+            # 首个正式版没有旧版清单可作补丁基线；此时省略参数，让更新打包任务生成整包清单。
+            if (Test-Path "$env:RUNNER_TEMP/update-bases/*-files.json") {
+              $gradleArgs += "-PpikoUpdateBases=$env:RUNNER_TEMP/update-bases"
+            }
+            if (Test-Path "$env:RUNNER_TEMP/update-retired/*-files.json") {
+              $gradleArgs += "-PpikoUpdateRetired=$env:RUNNER_TEMP/update-retired"
+            }
+            .\gradlew.bat :desktopApp:packageReleaseMsi :desktopApp:packageReleaseUpdate --stacktrace @gradleArgs
           }
 
       - name: Collect artifacts
@@ -400,6 +411,7 @@ jobs:
     env:
       ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.package }}
       ORG_GRADLE_PROJECT_pikoAppVersion: ${{ needs.version.outputs.name }}
+      ORG_GRADLE_PROJECT_pikoUpdateVersion: ${{ needs.version.outputs.name }}
       VERSION: ${{ needs.version.outputs.name }}
     steps:
       - uses: actions/checkout@v5
@@ -456,6 +468,7 @@ jobs:
     env:
       ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.package }}
       ORG_GRADLE_PROJECT_pikoAppVersion: ${{ needs.version.outputs.name }}
+      ORG_GRADLE_PROJECT_pikoUpdateVersion: ${{ needs.version.outputs.name }}
       VERSION: ${{ needs.version.outputs.name }}
     steps:
       - uses: actions/checkout@v5

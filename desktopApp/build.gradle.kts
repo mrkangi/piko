@@ -265,6 +265,9 @@ val releaseVersion = providers.gradleProperty("pikoDesktopVersion").map { it.tri
 val desktopPackageVersion = releaseVersion.getOrElse("1.0.0")
 // jpackage/DMG 只接受数字版本；应用内展示与更新比较仍用完整版本（fork 包带 -fork.N 后缀）。
 val displayVersion = providers.gradleProperty("pikoAppVersion").map { it.trim() }.filter { it.isNotEmpty() }
+// 更新附件与清单按完整版本命名，客户端以 Release tag 查找；安装包版本仍用上面的数字版本。
+val updateVersion = providers.gradleProperty("pikoUpdateVersion").map { it.trim() }.filter { it.isNotEmpty() }
+    .getOrElse(desktopPackageVersion)
 
 // X11 窗口的 WM_CLASS 由 AWT 按主类名生成（dev-piko-desktop-MainKt），桌面环境拿它对 .desktop 文件，
 // 对不上时 Dock 与任务栏认不出 Piko，显示成一个没有图标的 java 窗口。它没有公开的设置方法，
@@ -658,8 +661,8 @@ if (isWindowsHost) {
 tasks.register<UpdateArtifactsTask>("packageReleaseUpdate") {
     dependsOn("createReleaseDistributable")
     appImage = layout.dir(signedAppImage).orElse(layout.buildDirectory.dir("compose/binaries/main-release/app/$desktopPackageName"))
-    version = desktopPackageVersion
-    artifactPrefix = "piko-$hostPlatform-$desktopPackageVersion"
+    version = updateVersion
+    artifactPrefix = "piko-$hostPlatform-$updateVersion"
     outputDir = layout.buildDirectory.dir("compose/binaries/main-release/update")
     // 放着旧版 files.json 的目录，CI 由 .github/scripts/update-bases.sh 取来。相对路径按仓库根目录算，与在根目录跑 gradlew
     // 时的写法一致；按本模块算的话 test.yml 传的 smoke-bases 落到 desktopApp 下，一份清单都没取到，补丁包照样打出来
