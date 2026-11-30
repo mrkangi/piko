@@ -654,7 +654,9 @@ try {
         $imageSize = (Get-Item -LiteralPath (Asset $Next $NextVersion '-image.zip')).Length
         $fetched = (@(Get-Content -LiteralPath (Join-Path $releases 'bytes.log') | Where-Object { $_ -like "$imageName *" } |
             ForEach-Object { [long] ($_ -split ' ')[1] }) | Measure-Object -Sum).Sum
-        if ($ranged -and $fetched -ge $imageSize / 2) { Fail "image.zip by Range fetched $fetched of $imageSize bytes" }
+        # AOT 缓存与版本相关，每次构建都会变化；只换 7 个文件也可能超过全量的一半。
+        # 这里要证明的是 Range 路径没有退化成整包下载，而不是差异文件必须很小。
+        if ($ranged -and $fetched -ge $imageSize * 0.9) { Fail "image.zip by Range fetched $fetched of $imageSize bytes" }
         if (-not $ranged -and $fetched -lt $imageSize) { Fail "image.zip without Range fetched only $fetched of $imageSize bytes" }
         Write-Summary "Portable update through image.zip $(if ($ranged) { 'by Range' } else { 'without Range' }): $fetched of $imageSize bytes."
         EndStep
