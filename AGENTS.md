@@ -54,7 +54,7 @@ gh workflow run build.yml -f version=9.9.9 -f suffix=vr        # 只出产物、
 
 - **本地复合构建联调**：在本仓库 `local.properties` 中配置 `pikpak.sdk.dir=../pikpak-kotlin`，`settings.gradle.kts` 即通过 Gradle Composite Build 将依赖替换为该目录源码，修改 SDK 后下次编译直接生效，无需发布 SNAPSHOT 或修改版本号。SDK 目录下的 `local.properties` 须包含 `sdk.dir`（供复合构建中的 Android 插件定位 SDK）。两仓库的 Kotlin、AGP 与 Gradle 版本必须保持一致，否则 AGP 无法匹配两侧 Android 变体而直接解析失败。
 - **禁止使用 `mavenLocal`**：`publishToMavenLocal` 在未修改版本号时会覆盖本机缓存中的已发布正式版构件。
-- **发布节奏与命名空间配额**：Maven Central 对命名空间按月限制发版次数（`io.github.nihildigit` 配额为每月 11 次发版、5,460 个文件；2026 年 9 月曾因发布 18 版超限）。日常 SDK 改动累积在 SDK 仓库的 `main` 分支，`test.yml` 默认检出 SDK 的 `main` 分支执行复合构建，使 Piko 主干可直接使用尚未发版的 SDK 能力；`release.yml` 则严格拉取 `libs.versions.toml` 中锁定的已发布正式版。发布 Piko 前须先发布 SDK，待 `repo1.maven.org` 可解析新版本后再更新 Piko 依赖版本并打 tag。
+- **发布节奏与命名空间配额**：Maven Central 对命名空间按月限制发版次数（`io.github.nihildigit` 配额为每月 11 次发版、5,460 个文件；2026 年 9 月曾因发布 18 版超限）。日常 SDK 改动累积在 SDK 仓库的 `main` 分支，`test.yml` 默认检出 SDK 的 `main` 分支执行复合构建，使 Piko 主干可直接使用尚未发版的 SDK 能力；上游 `release.yml` 严格拉取 `libs.versions.toml` 中锁定的已发布正式版。fork 正式 tag（`v*-fork.*`）因依赖尚未发布的 SDK 能力，改用固定 `PIKPAK_SDK_REF` 源码构建，避免 SDK 3.x 传输层改动破坏可重复构建。发布上游 Piko 前仍须先发布 SDK，待 `repo1.maven.org` 可解析新版本后再更新 Piko 依赖版本并打 tag。
 
 ## 发版与多语言更新日志
 
@@ -70,7 +70,7 @@ gh workflow run build.yml -f version=9.9.9 -f suffix=vr        # 只出产物、
 
 ### 测试、构建来源证明与草稿公开
 
-1. `release.yml` 通过前置校验后，首先调用 `test.yml` 在真实系统环境运行全套单元测试与安装包冒烟测试（含 Windows、macOS、Linux 全新安装与应用内更新，固定使用已发布的 SDK）。修改发版脚本或工作流后，须先通过 `gh workflow run release.yml -f version=9.9.9` 执行一次演练（完整运行测试、打包与汇总并保留 workflow 产物，跳过创建 Release 与构建来源证明）。
+1. `release.yml` 通过前置校验后，首先调用 `test.yml` 在真实系统环境运行全套单元测试与安装包冒烟测试（含 Windows、macOS、Linux 全新安装与应用内更新；上游 tag 固定使用已发布的 SDK，fork tag 使用固定 SDK 源码）。修改发版脚本或工作流后，须先通过 `gh workflow run release.yml -f version=9.9.9` 执行一次演练（完整运行测试、打包与汇总并保留 workflow 产物，跳过创建 Release 与构建来源证明）。
 2. 全量测试通过后，Android、Windows（x64、arm64）、macOS（arm64）与 Linux（x64）并行构建正式包并执行 JVM 字节码校验（`VerifyClasses.java`），汇总至 `release` job 生成 Windows zstd 差分包、计算 `SHA256SUMS.txt`、生成 `release.json`，并出具两份构建来源证明：GitHub 原生 `attest-build-provenance` 与隔离上下文 `slsa-github-generator` 生成的 SLSA Build L3 证明（`multiple.intoto.jsonl`）。
 3. `release` job 将 `# zh-Hans` 段落拼接在 `.github/release-notes.md`（自 `## 下载` 起的设备附件表与校验说明）之前作为 GitHub Release 页面正文，同时将 `zh-Hans` 写入 `release.json` 的 `body` 字段，并将全部五种语言写入 `release.json` 的 `localized_notes` 字段，最终创建**草稿（Draft）** Release。草稿对 `releases/latest` 不可见，应用内更新在草稿公开前不会触发提示。应用内更新弹窗读取 GitHub Release 正文时在 `## 下载` 处截断（`GithubReleases.kt` 的 `updateNotesOf`，由 `ReleaseNotesTest` 守护），修改该标题须同步更新代码与模板；客户端同时按 `PikoLocale.effectiveLanguage` 优先展示匹配语言的更新说明（详见 `shared/src/commonMain/kotlin/dev/piko/shared/update/AGENTS.md`）。
 4. 核对草稿附件与正文无误后，执行 `gh release edit <tag> --draft=false` 正式公开。按 tag 查询的 GitHub REST 接口不返回草稿；若 `gh` 按 tag 无法定位草稿，可通过 `gh api repos/NihilDigit/piko/releases` 列表接口按 `tag_name` 取得 Release ID。若需手动执行 `gh release edit --notes-file` 修改正文，必须先读回原正文再写入，因为 `--notes-file` 会整段替换正文，直接覆盖会导致附件表丢失。

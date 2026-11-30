@@ -43,6 +43,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # fork 正式版使用固定 SDK 源码构建：Piko 分支已依赖尚未发布的 2.5.2 API，
+  # 而 SDK main 已进入 3.x 传输层重构，不能与当前客户端直接复合构建。
+  PIKPAK_SDK_REF: 8eaf5587a883ed4ea9bcca7b43a9194118719e63
+
 jobs:
   version:
     runs-on: ubuntu-latest
@@ -92,8 +97,9 @@ jobs:
     uses: ./.github/workflows/test.yml
     with:
       desktop: true
-      # 手动演练用 SDK main；正式 tag 仍严格使用已发布版本。
-      sdk-main: ${{ github.event_name == 'workflow_dispatch' }}
+      # 上游正式 tag 使用已发布 SDK；fork tag 使用固定 SDK 源码，见文件顶部的 PIKPAK_SDK_REF。
+      sdk-main: ${{ github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.') }}
+      sdk-ref: 8eaf5587a883ed4ea9bcca7b43a9194118719e63
 
   # 签名密钥只进这个 job，负责汇总发布的 release 不碰它。
   android:
@@ -111,13 +117,14 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: actions/checkout@v5
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
         with:
           repository: NihilDigit/pikpak-kotlin
           path: pikpak-kotlin
+          ref: ${{ env.PIKPAK_SDK_REF }}
 
       - name: Build against the SDK source
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
         shell: bash
         run: echo "pikpak.sdk.dir=pikpak-kotlin" >> local.properties
 
@@ -196,13 +203,14 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: actions/checkout@v5
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
         with:
           repository: NihilDigit/pikpak-kotlin
           path: pikpak-kotlin
+          ref: ${{ env.PIKPAK_SDK_REF }}
 
       - name: Build against the SDK source
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
         shell: bash
         run: echo "pikpak.sdk.dir=pikpak-kotlin" >> local.properties
 
@@ -390,13 +398,14 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: actions/checkout@v5
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
         with:
           repository: NihilDigit/pikpak-kotlin
           path: pikpak-kotlin
+          ref: ${{ env.PIKPAK_SDK_REF }}
 
       - name: Build against the SDK source
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
         shell: bash
         run: echo "pikpak.sdk.dir=pikpak-kotlin" >> local.properties
 
@@ -444,13 +453,14 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: actions/checkout@v5
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
         with:
           repository: NihilDigit/pikpak-kotlin
           path: pikpak-kotlin
+          ref: ${{ env.PIKPAK_SDK_REF }}
 
       - name: Build against the SDK source
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
         shell: bash
         run: echo "pikpak.sdk.dir=pikpak-kotlin" >> local.properties
 
