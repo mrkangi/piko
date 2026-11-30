@@ -312,9 +312,12 @@ jobs:
           if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
             .\gradlew.bat :desktopApp:packageReleaseMsi --stacktrace "-PpikoSignedAppImage=$env:RUNNER_TEMP/signed-image/Piko"
           } else {
-            $gradleArgs = @(
-              "-PpikoSignedAppImage=$env:RUNNER_TEMP/signed-image/Piko"
-            )
+            $gradleArgs = @()
+            # arm64 runner 上 jpackage 与更新打包并发时偶发 Gradle worker 超时，串行执行更稳。
+            if ('${{ matrix.arch }}' -eq 'arm64') {
+              $gradleArgs += "--max-workers=1"
+            }
+            $gradleArgs += "-PpikoSignedAppImage=$env:RUNNER_TEMP/signed-image/Piko"
             # 首个正式版没有旧版清单可作补丁基线；此时省略参数，让更新打包任务生成整包清单。
             if (Test-Path "$env:RUNNER_TEMP/update-bases/*-files.json") {
               $gradleArgs += "-PpikoUpdateBases=$env:RUNNER_TEMP/update-bases"
