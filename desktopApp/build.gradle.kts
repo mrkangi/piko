@@ -749,7 +749,7 @@ if (isLinuxHost) {
             desktopPackageName,
             desktopPackageVersion,
             linuxAppId,
-            "piko-$hostPlatform-$desktopPackageVersion",
+            "piko-$hostPlatform-$updateVersion",
             outDir.get().asFile.absolutePath,
             layout.buildDirectory.dir("appimage-tools").get().asFile.absolutePath,
         )
