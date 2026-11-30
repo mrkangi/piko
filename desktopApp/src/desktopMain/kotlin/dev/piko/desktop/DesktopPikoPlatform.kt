@@ -101,7 +101,8 @@ class DesktopPikoPlatform(
     override val motionStyle: MotionStyle = MotionStyle.Standard
 
     // jpackage 启动器写进 -Djpackage.app-version；gradle run 时没有，显示为开发版
-    override val appVersion: String = System.getProperty("jpackage.app-version") ?: "dev"
+    override val appVersion: String =
+        System.getProperty("piko.app-version") ?: System.getProperty("jpackage.app-version") ?: "dev"
 
     // Flatpak 里为 null：更新归 flatpak 管，自己也写不进 /app，界面据此不给检查更新的入口
     override val updater: DesktopAppUpdater? = DesktopAppUpdater.create()

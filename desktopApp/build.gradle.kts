@@ -263,6 +263,8 @@ val shellId = desktopPackageName
 // jpackage 直接拒绝。它与正式版可能同号，所以是不是发布构建另由 piko.release-build 标明，见 DesktopAppUpdater
 val releaseVersion = providers.gradleProperty("pikoDesktopVersion").map { it.trim() }.filter { it.isNotEmpty() }
 val desktopPackageVersion = releaseVersion.getOrElse("1.0.0")
+// jpackage/DMG 只接受数字版本；应用内展示与更新比较仍用完整版本（fork 包带 -fork.N 后缀）。
+val displayVersion = providers.gradleProperty("pikoAppVersion").map { it.trim() }.filter { it.isNotEmpty() }
 
 // X11 窗口的 WM_CLASS 由 AWT 按主类名生成（dev-piko-desktop-MainKt），桌面环境拿它对 .desktop 文件，
 // 对不上时 Dock 与任务栏认不出 Piko，显示成一个没有图标的 java 窗口。它没有公开的设置方法，
@@ -279,6 +281,7 @@ compose.desktop {
         jvmArgs += "-Dpiko.upgrade-code=$msiUpgradeUuid"
         if (shellId != "Piko") jvmArgs += "-Dpiko.shell-id=$shellId"
         if (releaseVersion.isPresent) jvmArgs += "-Dpiko.release-build=true"
+        if (displayVersion.isPresent) jvmArgs += "-Dpiko.app-version=${displayVersion.get()}"
         // 本机不带版本号打的包与 :desktopApp:run 一样用 ~/.piko-dev：否则它与装着的正式版共用 ~/.piko 与单实例锁，
         // 版本号又默认 1.0.0，日志里分不出是谁。CI 的打包与安装冒烟都传版本号，不受影响
         // 写正斜杠：jpackage 的 .cfg 把反斜杠当转义吃掉，C:\Users\x 读回来成了 C:Usersx
