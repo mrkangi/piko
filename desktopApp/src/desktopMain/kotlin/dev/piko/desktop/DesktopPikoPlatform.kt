@@ -101,7 +101,8 @@ class DesktopPikoPlatform(
     override val motionStyle: MotionStyle = MotionStyle.Standard
 
     // jpackage 启动器写进 -Djpackage.app-version；gradle run 时没有，显示为开发版
-    override val appVersion: String = System.getProperty("jpackage.app-version") ?: "dev"
+    override val appVersion: String =
+        System.getProperty("piko.app-version") ?: System.getProperty("jpackage.app-version") ?: "dev"
 
     // Flatpak 里为 null：更新归 flatpak 管，自己也写不进 /app，界面据此不给检查更新的入口
     override val updater: DesktopAppUpdater? = DesktopAppUpdater.create()
@@ -367,7 +368,7 @@ class DesktopPikoPlatform(
 
     override val videoPreview: VideoPreviewSupport = object : VideoPreviewSupport {
         @Composable
-        override fun rememberPreviewBackend(keyframeStart: Boolean): PreviewBackend {
+        override fun rememberPreviewBackend(keyframeStart: Boolean, fullFeatured: Boolean): PreviewBackend {
             BundledMpvRuntime.ensure()
             val playerJob = remember { SupervisorJob() }
             val playerScope = remember(playerJob) { CoroutineScope(Dispatchers.Main.immediate + playerJob) }
@@ -376,7 +377,17 @@ class DesktopPikoPlatform(
             val backend = remember(player) {
                 // 偏好是 StateFlow，first() 当场返回
                 val hardwareDecoding = runBlocking { preferences.hardwareDecodingFlow.first() }
-                MediampPreviewBackend(MediampPlaybackBackend(player, playerScope, preview = true, keyframeStart = keyframeStart, hardwareDecoding = hardwareDecoding))
+                val compatibleHardwareDecoding = runBlocking { preferences.compatibleHardwareDecodingFlow.first() }
+                MediampPreviewBackend(
+                    MediampPlaybackBackend(
+                        player,
+                        playerScope,
+                        preview = !fullFeatured,
+                        keyframeStart = keyframeStart,
+                        hardwareDecoding = hardwareDecoding,
+                        compatibleHardwareDecoding = compatibleHardwareDecoding,
+                    ),
+                )
             }
             DisposableEffect(backend, player) {
                 onDispose {

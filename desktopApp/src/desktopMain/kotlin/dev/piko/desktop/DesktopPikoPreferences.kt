@@ -8,6 +8,7 @@ import dev.piko.data.auth.PlayerGestureDefaults
 import dev.piko.data.auth.SidePanelPrefs
 import dev.piko.data.auth.SnailMode
 import dev.piko.shared.auth.SecretVault
+import dev.piko.shared.data.newClientDeviceId
 import dev.piko.shared.log.PikoLog
 import dev.piko.shared.net.ProxySetting
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +45,7 @@ class DesktopPikoPreferences(
     private val autoDetectClipboardLinks = MutableStateFlow(settings.get("ui.autoDetectClipboardLinks") == "true")
     private val reduceMotion = MutableStateFlow(settings.get(KEY_REDUCE_MOTION) == "true")
     private val hardwareDecoding = MutableStateFlow(settings.get(KEY_HARDWARE_DECODING, "true").toBoolean())
+    private val compatibleHardwareDecoding = MutableStateFlow(settings.get(KEY_COMPATIBLE_HARDWARE_DECODING) == "true")
     private val playbackMaxHeight = MutableStateFlow(settings.get(KEY_PLAYBACK_MAX_HEIGHT).toIntOrNull() ?: 0)
     private val downloadMaxHeight = MutableStateFlow(settings.get(KEY_DOWNLOAD_MAX_HEIGHT).toIntOrNull())
     private val playerSeekStepSeconds = MutableStateFlow(
@@ -96,6 +98,25 @@ class DesktopPikoPreferences(
     override suspend fun saveLocalMounts(serialized: String) {
         settings.set("drive.localMounts", serialized)
         localMounts.value = serialized
+    }
+    private val jellyfinServers = MutableStateFlow(settings.get("jellyfin.servers"))
+    override val jellyfinServersFlow: Flow<String> = jellyfinServers.asStateFlow()
+    override suspend fun saveJellyfinServers(serialized: String) {
+        settings.set("jellyfin.servers", serialized)
+        jellyfinServers.value = serialized
+    }
+    private val plexAccounts = MutableStateFlow(settings.get("plex.accounts"))
+    override val plexAccountsFlow: Flow<String> = plexAccounts.asStateFlow()
+    override suspend fun savePlexAccounts(serialized: String) {
+        settings.set("plex.accounts", serialized)
+        plexAccounts.value = serialized
+    }
+
+    private val lanShareSettings = MutableStateFlow(settings.get("lan.share.settings"))
+    override val lanShareSettingsFlow: Flow<String> = lanShareSettings.asStateFlow()
+    override suspend fun saveLanShareSettings(serialized: String) {
+        settings.set("lan.share.settings", serialized)
+        lanShareSettings.value = serialized
     }
 
     private val galleryShowImages = MutableStateFlow(settings.get("drive.galleryShowImages", "true").toBoolean())
@@ -167,6 +188,12 @@ class DesktopPikoPreferences(
     override suspend fun setHardwareDecoding(enabled: Boolean) {
         settings.set(KEY_HARDWARE_DECODING, enabled.toString())
         hardwareDecoding.value = enabled
+    }
+
+    override val compatibleHardwareDecodingFlow: Flow<Boolean> = compatibleHardwareDecoding.asStateFlow()
+    override suspend fun setCompatibleHardwareDecoding(enabled: Boolean) {
+        settings.set(KEY_COMPATIBLE_HARDWARE_DECODING, enabled.toString())
+        compatibleHardwareDecoding.value = enabled
     }
 
     override val playbackMaxHeightFlow: Flow<Int> = playbackMaxHeight.asStateFlow()
@@ -338,6 +365,13 @@ class DesktopPikoPreferences(
         settings.set(KEY_DOWNLOAD_TASKS, serialized)
     }
 
+    override suspend fun loadOrCreateClientDeviceId(): String {
+        settings.get(KEY_CLIENT_DEVICE_ID).takeIf { it.isNotBlank() }?.let { return it }
+        val created = newClientDeviceId()
+        settings.set(KEY_CLIENT_DEVICE_ID, created)
+        return created
+    }
+
     override suspend fun loadUploadTasks(): String = settings.get(KEY_UPLOAD_TASKS)
 
     override suspend fun saveUploadTasks(serialized: String) {
@@ -468,6 +502,8 @@ class DesktopPikoPreferences(
 
         const val MAX_PLAYBACK_ENTRIES = 500
         const val KEY_DOWNLOAD_TASKS = "download.tasks"
+        /** 沿用旧键值，避免升级后更换本机在 Jellyfin、Plex 与局域网共享中的身份。 */
+        const val KEY_CLIENT_DEVICE_ID = "download.remote.deviceId"
         const val KEY_OFFLINE_PACKS = "download.offlinePacks"
         const val KEY_UPLOAD_TASKS = "upload.tasks"
         /** 1.1.0 全机一份明文存解压密码的位置，只在迁移时读。之后按账号存在 DesktopSessionStore。 */
@@ -486,6 +522,7 @@ class DesktopPikoPreferences(
         const val KEY_AUTO_CHECK_UPDATES = "update.autoCheck"
         const val KEY_REDUCE_MOTION = "ui.reduceMotion"
         const val KEY_HARDWARE_DECODING = "player.hardwareDecoding"
+        const val KEY_COMPATIBLE_HARDWARE_DECODING = "player.compatibleHardwareDecoding"
         const val KEY_PLAYBACK_MAX_HEIGHT = "player.maxHeight"
         // 不沿用开发期的 download.maxHeight，理由同 Android 的 DOWNLOAD_MAX_HEIGHT
         const val KEY_DOWNLOAD_MAX_HEIGHT = "download.defaultMaxHeight"

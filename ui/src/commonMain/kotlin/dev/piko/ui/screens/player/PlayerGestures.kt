@@ -2,6 +2,9 @@ package dev.piko.ui.screens.player
 
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -12,20 +15,29 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalHapticFeedback
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.hypot
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.input.pointer.PointerEventPass
+import kotlin.math.PI
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 /**
  * 竖滑手势与上下方向键调节的一路电平，取值 0 到 1。由平台实现：Android 的亮度是窗口属性、
@@ -86,6 +98,11 @@ internal fun PlayerGestureLayer(
     modifier: Modifier = Modifier,
     // 为 true 时两侧的单点也交给 onDoubleTap，不等第二下：双击进退之后，读数还在就接着点
     seekTapActive: () -> Boolean = { false },
+    // VR 开启时单指/鼠标拖动改为转视角，双指捏合缩放视野，横滑进退与竖滑亮度音量让位
+    vrModeEnabled: Boolean = false,
+    vrFovDegrees: () -> Float = { 105f },
+    onVrPan: (deltaYawRadians: Float, deltaPitchRadians: Float) -> Unit = { _, _ -> },
+    onVrZoom: (scale: Float) -> Unit = {},
 ) {
     val haptic = LocalHapticFeedback.current
     // pointerInput 只以 isLocked 为 key，其余入参走 rememberUpdatedState，
@@ -100,12 +117,19 @@ internal fun PlayerGestureLayer(
     val seekTapActive by rememberUpdatedState(seekTapActive)
     val brightnessControl by rememberUpdatedState(brightness)
     val volumeControl by rememberUpdatedState(volume)
+    val readVrFov by rememberUpdatedState(vrFovDegrees)
+    val panVr by rememberUpdatedState(onVrPan)
+    val zoomVr by rememberUpdatedState(onVrZoom)
+    val flingScope = rememberCoroutineScope()
+    var vrFlingJob by remember { mutableStateOf<Job?>(null) }
 
     var gesture by remember { mutableStateOf<PlayerGesture?>(null) }
     var dragTotal by remember { mutableStateOf(Offset.Zero) }
     var dragOrigin by remember { mutableStateOf(Offset.Zero) }
     var adjustBaseValue by remember { mutableFloatStateOf(0f) }
     var boosting by remember { mutableStateOf(false) }
+    // 长按加速时手指多半会挪动，那段位移不算转视角
+    val boostingNow by rememberUpdatedState(boosting)
 
     // 系统返回手势占着的左右两条：从这里起手的拖动交给系统，不当作进退、调音量亮度。
     // 三键导航与桌面上宽度为 0，不受影响。点按不在此列：系统只拦从边缘起手的滑动
@@ -198,8 +222,89 @@ internal fun PlayerGestureLayer(
                     pressX = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial).position.x
                 }
             }
-            .pointerInput(isLocked) {
-                if (isLocked) return@pointerInput
+            // VR 视角：拖动画面转视角，双指捏合缩放。位移换算成角度与画面宽度的比例，
+            // 拉近时同样的手指数走得更细，拉远时一转就是一大片
+            .pointerInput(isLocked, vrModeEnabled) {
+                if (isLocked || !vrModeEnabled) {
+                    vrFlingJob?.cancel()
+                    return@pointerInput
+                }
+                awaitEachGesture {
+                    val firstDown = awaitFirstDown(requireUnconsumed = false)
+                    vrFlingJob?.cancel()
+                    if (pressX < edgeLeft || pressX > size.width - edgeRight) return@awaitEachGesture
+                    val velocityTracker = VelocityTracker()
+                    velocityTracker.addPosition(firstDown.uptimeMillis, firstDown.position)
+                    var pastSlop = false
+                    var panMotion = Offset.Zero
+                    var zoomMotion = 1f
+                    var hadMultiTouch = false
+                    val touchSlop = viewConfiguration.touchSlop
+
+                    do {
+                        val event = awaitPointerEvent()
+                        if (boostingNow) break
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount >= 2) hadMultiTouch = true
+                        if (pressedCount == 0) break
+
+                        val zoomChange = event.calculateZoom()
+                        val panChange = event.calculatePan()
+                        if (!pastSlop) {
+                            zoomMotion *= zoomChange
+                            panMotion += panChange
+                            val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                            val zoomDistance = abs(1f - zoomMotion) * centroidSize
+                            if (pressedCount >= 2 || zoomDistance > touchSlop || panMotion.getDistance() > touchSlop) {
+                                pastSlop = true
+                            }
+                        }
+                        if (pastSlop) {
+                            if (panChange != Offset.Zero) {
+                                val width = size.width.toFloat().coerceAtLeast(1f)
+                                val fovRadians = (readVrFov() * PI / 180.0).toFloat()
+                                panVr(panChange.x / width * fovRadians, panChange.y / width * fovRadians)
+                            }
+                            if (zoomChange != 1f) zoomVr(zoomChange)
+                            event.changes.forEach { change ->
+                                if (pressedCount == 1 && !hadMultiTouch) {
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                }
+                                if (change.positionChanged()) change.consume()
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+
+                    // 借鉴 MD360Player4Android 的 MDTouchHelper 惯性阻尼：单指快速拨动松手后平滑滑行，再按即停
+                    if (pastSlop && !hadMultiTouch && !boostingNow) {
+                        val velocity = velocityTracker.calculateVelocity()
+                        val speedPxPerSec = hypot(velocity.x, velocity.y)
+                        if (speedPxPerSec >= VR_FLING_MIN_VELOCITY_PX_PER_SEC) {
+                            val width = size.width.toFloat().coerceAtLeast(1f)
+                            var vx = velocity.x.coerceIn(-VR_FLING_MAX_VELOCITY_PX_PER_SEC, VR_FLING_MAX_VELOCITY_PX_PER_SEC)
+                            var vy = velocity.y.coerceIn(-VR_FLING_MAX_VELOCITY_PX_PER_SEC, VR_FLING_MAX_VELOCITY_PX_PER_SEC)
+                            vrFlingJob = flingScope.launch {
+                                var lastNanos = 0L
+                                while (hypot(vx, vy) > VR_FLING_STOP_VELOCITY_PX_PER_SEC) {
+                                    val dtSeconds = withFrameNanos { now ->
+                                        val dt = if (lastNanos == 0L) 0f else ((now - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                                        lastNanos = now
+                                        dt
+                                    }
+                                    if (dtSeconds <= 0f) continue
+                                    val fovRadians = (readVrFov() * PI / 180.0).toFloat()
+                                    panVr((vx * dtSeconds) / width * fovRadians, (vy * dtSeconds) / width * fovRadians)
+                                    val decay = exp(-VR_FLING_DAMPING * dtSeconds)
+                                    vx *= decay
+                                    vy *= decay
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .pointerInput(isLocked, vrModeEnabled) {
+                if (isLocked || vrModeEnabled) return@pointerInput
                 // 方向只判一次；竖滑而平台没有对应电平时，这次拖动整个忽略
                 var directionDecided = false
                 // 从系统返回手势区起手的这次拖动整个不理会，也不消费，系统照常接走
@@ -285,11 +390,17 @@ private fun levelFor(
 internal const val SIDE_ZONE_FRACTION = 0.35f
 
 // 划过整个宽度跳的时长。Animeko 取 97 秒，为的是划满一屏刚好跳过番剧 90 秒的片头片尾；网盘里放的多是电影，
-// 两个小时的片子一屏只走一分半太慢，取 5 分钟
-private const val SEEK_FULL_WIDTH_MILLIS = 300_000L
+// 两个小时的片子一屏只走一分半太慢，取 5 分钟。进度条上的触屏横滑也用同一量程，见 PlayerSeekBar。
+internal const val SEEK_FULL_WIDTH_MILLIS = 300_000L
 
 // 横滑途中手指往上挪开多远取消这次进退，同取 Animeko 的值
 private val SEEK_CANCEL_DISTANCE = 144.dp
 
 // 竖向划过手势层高度的 75% 对应亮度或音量的全量程
 private const val ADJUST_TRAVEL_RATIO = 0.75f
+
+// VR 视角惯性滑行参数（参考 MD360Player4Android MDFlingConfig 的阻尼手感）
+private const val VR_FLING_MIN_VELOCITY_PX_PER_SEC = 180f
+private const val VR_FLING_MAX_VELOCITY_PX_PER_SEC = 6_000f
+private const val VR_FLING_STOP_VELOCITY_PX_PER_SEC = 25f
+private const val VR_FLING_DAMPING = 7.5f

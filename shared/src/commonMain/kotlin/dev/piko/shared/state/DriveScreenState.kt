@@ -13,6 +13,7 @@ import dev.piko.shared.data.ImportPreviewLocation
 import dev.piko.shared.data.isDriveFolderId
 import dev.piko.shared.data.isExtractableArchive
 import dev.piko.shared.data.isImportPreview
+import dev.piko.shared.data.isAuthenticationFailure
 import dev.piko.shared.data.outsideArchives
 import dev.piko.data.repository.isPlayableVideo
 import io.github.nihildigit.pikpak.thumbnailUrlOf
@@ -64,7 +65,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
@@ -113,6 +116,8 @@ private const val PREFETCH_DWELL_MILLIS = 400L
 private val HIGHLIGHT_RETRY_DELAYS = listOf(300L, 600L, 800L, 1000L)
 
 private const val TAG = "Drive"
+// 大目录（DCIM、相机导出等）先把文件画出来，名字解析与作品分区在后台补，避免首屏等完整解析。
+private const val DEFERRED_FOLDER_ANALYSIS_FILES = 1_000
 
 /** 对归档条目做只有网盘文件才能做的事时的提示。 */
 private val VAULTED_NEEDS_RESTORE: String get() = tr("已归档项目需先恢复至网盘", "Restore archived items to the drive first", "アーカイブ済みの項目は先にドライブへ復元してください", "보관된 항목은 먼저 드라이브로 복원해 주세요", "已歸檔項目需先還原至雲端硬碟")
@@ -311,7 +316,14 @@ class DriveScreenState(
      * 眼前不是网盘里的文件夹：库、压缩包或添加链接的虚拟子目录。这里不能新建、上传、粘贴或接住拖放。
      */
     val isLocalPlace: Boolean by derivedStateOf { dev.piko.shared.data.LocalLocation.isLocal(activeFolderId) }
-    val isVirtualPlace: Boolean by derivedStateOf { isLocalPlace || libraryView != null || archiveView != null || importPreviewView != null }
+    val isDevicePlace: Boolean by derivedStateOf { dev.piko.shared.data.DeviceLocation.isDevice(activeFolderId) }
+    val isLanPlace: Boolean by derivedStateOf { dev.piko.shared.data.LanLocation.isLan(activeFolderId) }
+    val isJellyfinPlace: Boolean by derivedStateOf { dev.piko.shared.data.JellyfinLocation.isJellyfin(activeFolderId) }
+    val isPlexPlace: Boolean by derivedStateOf { dev.piko.shared.data.PlexLocation.isPlex(activeFolderId) }
+    val isVirtualPlace: Boolean by derivedStateOf {
+        isLocalPlace || isDevicePlace || isLanPlace || isJellyfinPlace || isPlexPlace ||
+            libraryView != null || archiveView != null || importPreviewView != null
+    }
 
     /**
      * 最近添加与播放历史里每个文件对应的那条记录，按文件 ID。列表的副文本（何时添加、看到哪里）
@@ -332,7 +344,13 @@ class DriveScreenState(
             it.source === files || (it.folderId != null && it.folderId == loadedFolderId && it.folderId == activeFolderId)
         }?.structure
     }
-    val isDisplayStructureReady: Boolean by derivedStateOf { isSearching || (isVirtualPlace && !isLocalPlace && !usesFolderStructure) || currentAnalysis != null }
+    val isDisplayStructureReady: Boolean by derivedStateOf {
+        // 大目录先画出文件，名字解析与分区在后台补；否则 DCIM 这类几千项的目录要等整轮解析才撤骨架屏。
+        isSearching ||
+            (loadedFolderId != null && loadedFolderId == activeFolderId && files.isNotEmpty()) ||
+            (isVirtualPlace && !isLocalPlace && !isDevicePlace && !isLanPlace && !usesFolderStructure) ||
+            currentAnalysis != null
+    }
 
     /** 列过的文件夹空不空，见 PikoDriveRepository.folderEmptiness。 */
     val folderEmptiness get() = driveRepo.folderEmptiness
@@ -350,7 +368,7 @@ class DriveScreenState(
     // 整层都是次要项时不折叠（原盘的 CLIPINF/ 全是结构文件）：折光了列表为空，连折叠横幅也没处放
     private val isFoldingActive: Boolean by derivedStateOf {
         val folded = currentAnalysis?.foldedIds ?: return@derivedStateOf false
-        isHeuristicFilterEnabled && isNameParsing && (!isVirtualPlace || isLocalPlace) && folded.size < files.size && isFoldingScope(files)
+        isHeuristicFilterEnabled && isNameParsing && (!isVirtualPlace || isLocalPlace || isDevicePlace || isLanPlace) && folded.size < files.size && isFoldingScope(files)
     }
 
     val potentialHiddenCount: Int by derivedStateOf {
@@ -415,7 +433,7 @@ class DriveScreenState(
             libraryView?.isSession == true -> sessionItems { blockId -> isSessionGroupExpanded(blockId) }
             // 库里的条目散在全盘各处，按作品与分区归拢的是一个目录里的东西，这里照原来的先后平铺；
             // 压缩包里的也平铺、不折叠：在包里多半是挑要解压的几项，折起来的次要文件正是要挑的一部分
-            structure == null || (isVirtualPlace && !isLocalPlace && importPreviewView == null) -> files.map { DriveListItem.File(it, null) }
+            structure == null || (isVirtualPlace && !isLocalPlace && !isDevicePlace && !isLanPlace && importPreviewView == null) -> files.map { DriveListItem.File(it, null) }
             !isNameParsing || !foldersFirst || structure.blocks.isEmpty() || sortOrder == PikoFileSortOrder.DURATION_DESC || sortOrder == PikoFileSortOrder.DURATION_ASC ->
                 filterDriveFiles(files, structure.foldedIds, enabled = hideFolded, revealAll = false).map { file ->
                     val view = if (isNameParsing) structure.views[file.id]?.let { view ->
@@ -430,7 +448,7 @@ class DriveScreenState(
     /** 眼前按作品与分区排：不在搜索、不在库或压缩包里、解析开着、未按时长排序且认出了作品。 */
     private val isStructured: Boolean by derivedStateOf {
         val structure = currentAnalysis
-        !isSearching && (!isVirtualPlace || isLocalPlace || importPreviewView != null) && isNameParsing && foldersFirst &&
+        !isSearching && (!isVirtualPlace || isLocalPlace || isDevicePlace || isLanPlace || importPreviewView != null) && isNameParsing && foldersFirst &&
             sortOrder != PikoFileSortOrder.DURATION_DESC && sortOrder != PikoFileSortOrder.DURATION_ASC &&
             structure != null && structure.blocks.isNotEmpty()
     }
@@ -801,6 +819,7 @@ class DriveScreenState(
             launch { driveRepo.folderChanges.collect { change ->
                 if (change is DriveChange.Starred) {
                     libraryListings.remove(DriveLibrary.STARRED)
+                    if (libraryView == DriveLibrary.STARRED) reloads.trySend(Unit)
                 }
                 if (change is DriveChange.Renamed && change.parentId == activeFolderId && libraryView == null && archiveView == null && !isSearching) {
                     val folderId = activeFolderId
@@ -854,6 +873,24 @@ class DriveScreenState(
             for (reload in reloads) {
                 load()
                 loadJob?.join()
+            }
+        }
+        scope.launch {
+            driveRepo.localMediaUpdates.collect { updates ->
+                val folderId = activeFolderId
+                val patch = updates.asSequence()
+                    .filter { it.folderId == folderId }
+                    .associateBy { it.file.id }
+                if (patch.isEmpty() || files.none { it.id in patch }) return@collect
+                fun patched(list: List<FileStat>) = list.map { patch[it.id]?.file ?: it }
+                Snapshot.withMutableSnapshot {
+                    if (activeFolderId != folderId) return@withMutableSnapshot
+                    val next = patched(files)
+                    remoteFiles = patched(remoteFiles)
+                    files = next
+                    analysis = analysis?.takeIf { it.folderId == folderId }
+                        ?.let { FolderAnalysis(it.folderId, next, it.structure) }
+                }
             }
         }
     }
@@ -1091,7 +1128,7 @@ class DriveScreenState(
                             null
                         } else {
                             val merged = withImportPreviews(folderId, sorted)
-                            Triple(sorted, merged, DriveAnalysisCache.analyze(merged))
+                            Triple(sorted, merged, if (merged.size >= DEFERRED_FOLDER_ANALYSIS_FILES) null else DriveAnalysisCache.analyze(merged))
                         }
                     }
                     if (prepared == null || activeFolderId != folderId) return@onSuccess
@@ -1101,16 +1138,29 @@ class DriveScreenState(
                         remoteFiles = rawFiles
                         files = nextFiles
                         loadedFolderId = folderId
-                        revealHighlightedItems(structure, highlightedFileIds)
-                        analysis = FolderAnalysis(folderId, nextFiles, structure)
+                        if (structure != null) revealHighlightedItems(structure, highlightedFileIds)
+                        analysis = structure?.let { FolderAnalysis(folderId, nextFiles, it) }
                         loadError = null
+                        if (structure == null) {
+                            isLoading = false
+                            isRefreshing = false
+                        }
+                    }
+                    if (structure == null) {
+                        val analyzed = withContext(Dispatchers.Default) { DriveAnalysisCache.analyze(nextFiles) }
+                        if (activeFolderId != folderId) return@onSuccess
+                        Snapshot.withMutableSnapshot {
+                            if (activeFolderId != folderId) return@withMutableSnapshot
+                            revealHighlightedItems(analyzed, highlightedFileIds)
+                            analysis = FolderAnalysis(folderId, nextFiles, analyzed)
+                        }
                     }
                 }
                 .logFailure(TAG, "读取目录失败：${logFile(folderId, "")}，$elapsed ms，${if (files.isEmpty()) "无旧内容" else "保留旧内容 ${files.size} 项"}")
                 .onFailure {
                     // 消息是一次性的，弹完就没了；而列表此刻显示的是上一次的内容，
                     // 界面需要一个持续的标记才能说明「这是陈旧数据」
-                    loadError = it.message ?: tr("读取网盘失败", "Failed to load drive", "ドライブを読み込めませんでした", "드라이브를 불러오지 못했습니다", "讀取雲端硬碟失敗")
+                    loadError = loadFailureMessage(it, tr("读取网盘失败", "Failed to load drive", "ドライブを読み込めませんでした", "드라이브를 불러오지 못했습니다", "讀取雲端硬碟失敗"))
                     _messages.tryEmit(tr("加载失败", "Failed to load", "読み込みに失敗しました", "불러오지 못했습니다", "載入失敗"))
                 }
             isLoading = false
@@ -1163,7 +1213,7 @@ class DriveScreenState(
                 }
                 .logFailure(TAG, tr("读取${library.title}失败", "Failed to load ${library.title}", "${library.title}を読み込めませんでした", "${library.title} 불러오기 실패", "讀取${library.title}失敗"))
                 .onFailure {
-                    loadError = it.message ?: tr("读取${library.title}失败", "Failed to load ${library.title}", "${library.title}を読み込めませんでした", "${library.title} 불러오기 실패", "讀取${library.title}失敗")
+                    loadError = loadFailureMessage(it, tr("读取${library.title}失败", "Failed to load ${library.title}", "${library.title}を読み込めませんでした", "${library.title} 불러오기 실패", "讀取${library.title}失敗"))
                     _messages.tryEmit(tr("加载失败", "Failed to load", "読み込みに失敗しました", "불러오지 못했습니다", "載入失敗"))
                 }
             isLoading = false
@@ -1351,7 +1401,26 @@ class DriveScreenState(
             LibraryListing(files, emptyMap())
         }
         DriveLibrary.RECENT -> driveRepo.recentlyAdded().map(::eventListing)
-        DriveLibrary.HISTORY -> driveRepo.playHistory().map(::eventListing)
+        DriveLibrary.HISTORY -> coroutineScope {
+            val jellyfinDeferred = async { driveRepo.jellyfinPlayHistory().getOrDefault(emptyList()) }
+            val plexDeferred = async { driveRepo.plexPlayHistory().getOrDefault(emptyList()) }
+            val remote = driveRepo.playHistory()
+            val jellyfin = jellyfinDeferred.await()
+            val plex = plexDeferred.await()
+            val mediaServer = jellyfin + plex
+            remote.map { page ->
+                val listing = eventListing(page)
+                if (mediaServer.isEmpty()) listing
+                else {
+                    val combined = mediaServer.map { it to it.params["last_played"].orEmpty() } +
+                        listing.files.map { it to listing.events[it.id]?.updatedTime.orEmpty() }
+                    LibraryListing(combined.sortedByDescending { it.second }.map { it.first }, listing.events)
+                }
+            }.recoverCatching { error ->
+                if (mediaServer.isEmpty()) throw error
+                LibraryListing(mediaServer, emptyMap())
+            }
+        }
         DriveLibrary.DUPLICATES -> error("${library.title}的内容来自会话，不经网络")
     }
 
@@ -1448,6 +1517,9 @@ class DriveScreenState(
 
     /** 清空播放历史。服务端没有撤销，官方客户端里的历史一起没了，由界面先确认。 */
     fun clearPlayHistory() {
+        if (files.any { dev.piko.shared.data.JellyfinLocation.isJellyfin(it.id) || dev.piko.shared.data.PlexLocation.isPlex(it.id) }) {
+            _messages.tryEmit(tr("媒体服务器的播放记录需在服务器端清除", "Media server playback history must be cleared on the server", "メディアサーバーの再生履歴はサーバー側で削除してください", "미디어 서버 재생 기록은 서버에서 삭제해야 합니다", "媒體伺服器的播放記錄需在伺服器端清除"))
+        }
         submitHistoryAction(HistoryEditCommand.ClearPlay)
     }
 
@@ -1781,6 +1853,13 @@ class DriveScreenState(
         folders.forEach { (folder, content) -> _folderViews[folder.id] = folderView(folder, content) }
     }
 
+    private fun loadFailureMessage(error: Throwable, fallback: String): String =
+        if (error is PikPakException && error.isAuthenticationFailure()) {
+            tr("登录状态已失效，请重新登录", "Your session has expired. Please sign in again", "ログイン状態の有効期限が切れました。再ログインしてください", "로그인 상태가 만료되었습니다. 다시 로그인해 주세요", "登入狀態已失效，請重新登入")
+        } else {
+            error.message ?: fallback
+        }
+
     private suspend fun folderView(folder: FileStat, content: List<ChildFile>?): DriveFolderView {
         while (true) {
             val revision = dev.piko.shared.i18n.PikoLocale.revision
@@ -2024,7 +2103,20 @@ class DriveScreenState(
             _messages.tryEmit(tr("请先将链接项目保存至网盘", "Save link items to the drive first", "リンク項目を先にドライブへ保存してください", "링크 항목을 먼저 드라이브에 저장해 주세요", "請先將連結項目儲存至雲端硬碟"))
             if (nonPreview.isEmpty()) return
         }
-        val (vaulted, real) = nonPreview.partition { it.isVaulted }
+        val (jellyfin, rest) = nonPreview.partition { dev.piko.shared.data.JellyfinLocation.isJellyfin(it.id) }
+        if (jellyfin.isNotEmpty()) {
+            scope.launch {
+                driveRepo.setJellyfinStarred(jellyfin, starred)
+                    .onSuccess {
+                        _messages.tryEmit(if (starred) tr("已添加收藏", "Added to favorites", "お気に入りに追加しました", "즐겨찾기에 추가했습니다", "已加入收藏") else tr("已取消收藏", "Removed from favorites", "お気に入りから削除しました", "즐겨찾기에서 제거했습니다", "已取消收藏"))
+                    }
+                    .onFailure {
+                        PikoLog.w(TAG, "修改 Jellyfin 收藏失败", it)
+                        _messages.tryEmit(if (starred) tr("添加收藏失败", "Failed to add favorite", "お気に入りに追加できませんでした", "즐겨찾기에 추가하지 못했습니다", "加入收藏失敗") else tr("取消收藏失败", "Failed to remove favorite", "お気に入りから削除できませんでした", "즐겨찾기에서 제거하지 못했습니다", "取消收藏失敗"))
+                    }
+            }
+        }
+        val (vaulted, real) = rest.partition { it.isVaulted }
         if (vaulted.isNotEmpty()) {
             val withResolvedParent = vaulted.map { item ->
                 if (item.parentId.isNotEmpty()) item
@@ -2035,7 +2127,7 @@ class DriveScreenState(
                 }
             }
             driveRepo.setVaultStarred(withResolvedParent, starred)
-            if (real.isEmpty()) {
+            if (real.isEmpty() && jellyfin.isEmpty()) {
                 _messages.tryEmit(if (starred) tr("已添加星标", "Starred", "スターを付けました", "별표를 추가했습니다", "已新增星號") else tr("已取消星标", "Unstarred", "スターを外しました", "별표를 해제했습니다", "已取消星號"))
             }
         }
@@ -2179,8 +2271,8 @@ class DriveScreenState(
      * 在这里拦而不是在各个按钮上：键盘、拖放与命令栏都走到这几个入口。
      */
     private fun withoutVaulted(ids: List<String>): List<String> {
-        if (ids.any(dev.piko.shared.data.LocalLocation::isLocal)) {
-            _messages.tryEmit(tr("本地文件夹为只读", "Local folders are read-only", "ローカルフォルダーは読み取り専用です", "로컬 폴더는 읽기 전용입니다", "本機資料夾為唯讀"))
+        if (ids.any(dev.piko.shared.data.VirtualLocation::isVirtual)) {
+            _messages.tryEmit(tr("设备与本机文件夹为只读", "Device and local folders are read-only", "デバイスとローカルフォルダーは読み取り専用です", "기기 및 로컬 폴더는 읽기 전용입니다", "裝置與本機資料夾為唯讀"))
             return emptyList()
         }
         if (refusedInArchive(ids)) return emptyList()

@@ -17,6 +17,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -39,6 +40,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
@@ -61,18 +63,24 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.ViewInAr
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -91,6 +99,7 @@ import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -104,8 +113,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerType
@@ -119,6 +131,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.wrapContentWidth
 import dev.piko.ui.components.MorphContainer
+import dev.piko.ui.components.PikoDropdownMenu
+import dev.piko.ui.components.menuItemShape
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.animation.core.spring
 import androidx.compose.ui.unit.IntOffset
@@ -129,6 +143,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
@@ -154,6 +169,7 @@ import java.math.RoundingMode
 import java.util.Locale
 import kotlin.math.abs
 import dev.piko.data.auth.PlayerGestureDefaults
+import dev.piko.shared.media.player.VrModeState
 import kotlin.math.roundToInt
 
 /**
@@ -175,12 +191,18 @@ fun PlayerTopBar(
     isLocalPlayback: Boolean,
     onBackClick: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 内嵌在视频详情页时不重复画标题：详情正文会完整展示标题，顶栏只留返回与操作。 */
+    showTitle: Boolean = true,
+    /** 紧凑画面：缩小容器与内边距，给内嵌播放器让出更多画面。 */
+    compact: Boolean = false,
     onTracksClick: (() -> Unit)? = null,
     onStatsClick: (() -> Unit)? = null,
     onSettingsClick: (() -> Unit)? = null,
 ) {
     // 桌面端独立的播放窗口没有标题栏：关窗按钮放在右上角，与其他按钮同款，左边的返回键与它重复，不再显示
     val framelessWindow = LocalFramelessWindow.current
+    val buttonContainer = if (compact) CompactPlayerIconButtonSize else null
+    val buttonIconSize = if (compact) 20.dp else 24.dp
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -190,7 +212,7 @@ fun PlayerTopBar(
             .windowInsetsPadding(
                 WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
             )
-            .padding(horizontal = 8.dp, vertical = 8.dp),
+            .padding(horizontal = if (compact) 6.dp else 8.dp, vertical = if (compact) 4.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (framelessWindow == null) {
@@ -199,39 +221,42 @@ fun PlayerTopBar(
                 label = tr("返回", "Back", "戻る", "뒤로", "返回"),
                 onClick = onBackClick,
                 tooltipBelow = true,
-                containerSize = IconButtonDefaults.smallContainerSize(IconButtonDefaults.IconButtonWidthOption.Narrow),
+                containerSize = buttonContainer,
+                iconSize = buttonIconSize,
             )
         }
         // 标题这一块兼做拖动窗口的地方（仅限没有标题栏的桌面窗口）
-        Box(Modifier.weight(1f).windowDragArea().padding(horizontal = 12.dp)) {
-            TooltipBox(
-                positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
-                tooltip = { PlainTooltip { Text(title) } },
-                state = rememberTooltipState(),
-            ) {
-                Column {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMediumEmphasized,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.MiddleEllipsis,
-                    )
-                    if (episodeLabel != null || isLocalPlayback) {
-                        Row(
-                            modifier = Modifier.padding(top = 2.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (episodeLabel != null) {
-                                Text(
-                                    text = episodeLabel,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                )
+        Box(Modifier.weight(1f).windowDragArea().padding(horizontal = if (compact) 6.dp else 12.dp)) {
+            if (showTitle) {
+                TooltipBox(
+                    positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+                    tooltip = { PlainTooltip { Text(title) } },
+                    state = rememberTooltipState(),
+                ) {
+                    Column {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleMediumEmphasized,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.MiddleEllipsis,
+                        )
+                        if (episodeLabel != null || isLocalPlayback) {
+                            Row(
+                                modifier = Modifier.padding(top = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (episodeLabel != null) {
+                                    Text(
+                                        text = episodeLabel,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                }
+                                if (isLocalPlayback) LocalPlaybackBadge()
                             }
-                            if (isLocalPlayback) LocalPlaybackBadge()
                         }
                     }
                 }
@@ -244,6 +269,8 @@ fun PlayerTopBar(
                 onClick = onTracksClick,
                 tooltipBelow = true,
                 shortcut = "C",
+                containerSize = buttonContainer,
+                iconSize = buttonIconSize,
             )
         }
         if (onStatsClick != null) {
@@ -252,6 +279,8 @@ fun PlayerTopBar(
                 label = tr("详细信息", "Details", "詳細情報", "세부 정보", "詳細資訊"),
                 onClick = onStatsClick,
                 tooltipBelow = true,
+                containerSize = buttonContainer,
+                iconSize = buttonIconSize,
             )
         }
         if (onSettingsClick != null) {
@@ -260,6 +289,8 @@ fun PlayerTopBar(
                 label = tr("播放设置", "Playback settings", "再生設定", "재생 설정", "播放設定"),
                 onClick = onSettingsClick,
                 tooltipBelow = true,
+                containerSize = buttonContainer,
+                iconSize = buttonIconSize,
             )
         }
         if (framelessWindow != null) {
@@ -269,12 +300,16 @@ fun PlayerTopBar(
                 label = if (onTop) tr("取消置顶", "Unpin", "最前面表示を解除", "고정 해제", "取消置頂") else tr("置顶", "Pin on top", "最前面に表示", "항상 위에 표시", "置頂"),
                 onClick = { framelessWindow.setAlwaysOnTop(!onTop) },
                 tooltipBelow = true,
+                containerSize = buttonContainer,
+                iconSize = buttonIconSize,
             )
             PlayerIconButton(
                 icon = Icons.Filled.Close,
                 label = tr("关闭", "Close", "閉じる", "닫기", "關閉"),
                 onClick = framelessWindow::close,
                 tooltipBelow = true,
+                containerSize = buttonContainer,
+                iconSize = buttonIconSize,
             )
         }
     }
@@ -432,13 +467,13 @@ private fun PlayPauseButton(
     }
     fun containerColorOf(face: CenterFace): Color = when (face) {
         is CenterFace.Readout -> colors.tertiary
-        CenterFace.Loading -> colors.primaryContainer
-        CenterFace.Icon -> colors.primary
+        // 暂停与加载时用半透明深色玻璃，画面从底下透出来，不再被一整块实色盖住
+        CenterFace.Loading -> GLASS_SCRIM
+        CenterFace.Icon -> GLASS_SCRIM
     }
     fun contentColorOf(face: CenterFace): Color = when (face) {
         is CenterFace.Readout -> colors.onTertiary
-        CenterFace.Loading -> colors.onPrimaryContainer
-        CenterFace.Icon -> colors.onPrimary
+        else -> Color.White
     }
     // 按钮的标签只说点下去做什么：读数形态下点击照样是播放或暂停，标签换成读数的话，读屏念完读数却不知道这一下做了什么
     val actionLabel = when {
@@ -470,6 +505,7 @@ private fun PlayPauseButton(
             anchorSize = size,
             onClick = onClick,
             interactionSource = interactionSource,
+            containerBorder = { face -> if (face is CenterFace.Readout) null else GLASS_BORDER },
             containerModifier = Modifier
                 .handCursor()
                 .semantics { contentDescription = actionLabel },
@@ -530,7 +566,8 @@ private val READOUT_BAR_WIDTH = 120.dp
 private val PlayContainerSize = DpSize(64.dp, 56.dp)
 
 /**
- * 播放器底栏：进度条在上，时间与选集、倍速、全屏在下。
+ * 播放器底栏：非内嵌时进度条在上，时间与选集、倍速、全屏在下。
+ * 内嵌详情页只画紧凑的一行控件，贴底进度条由 [MobilePlayerControls] 单独常驻。
  *
  * 系统手势区的处理分两层：整栏让出 safeDrawing；进度条额外让出左右两侧的系统手势区，
  * 那里的横向拖动会被系统返回手势先拿走。按钮只响应点击，不受手势区影响，不必让。
@@ -544,9 +581,14 @@ internal fun PlayerBottomBar(
     positionMillis: Long,
     /** 画面上拖动进度的目标处，不为 null 时进度条与时间停在这里，见 PlayerSeekBar 的 previewMillis。 */
     previewPositionMillis: Long?,
+    /** 拖动时显示在进度条上方的当前帧；为 null 时仍只显示时间气泡。 */
+    seekPreview: SeekPreviewFrame? = null,
     durationMillis: Long,
     bufferedPositionMillis: Long,
     playbackSpeed: Float?,
+    /** 云视频可切换的清晰度；挂载与本地来源为空。 */
+    qualityOptions: List<String> = emptyList(),
+    currentQuality: String? = null,
     showEpisodes: Boolean,
     /** 上一集、下一集两个快捷键。窄窗口不给，换集走选集面板。 */
     showEpisodeSkip: Boolean,
@@ -560,12 +602,34 @@ internal fun PlayerBottomBar(
     isSpeedPopupOpen: Boolean,
     onSpeedPopupOpenChange: (Boolean) -> Unit,
     onSpeedChange: (Float) -> Unit,
+    isQualityPopupOpen: Boolean = false,
+    onQualityPopupOpenChange: (Boolean) -> Unit = {},
+    onQualityChange: (String) -> Unit = {},
     onEpisodesClick: () -> Unit,
     /** 顺时针转 90 度；后端不能旋转时为 null，不给按钮。 */
     onRotate: (() -> Unit)?,
+    /** VR 视角；后端不支持时为 null，整枚快捷按钮隐藏。 */
+    vrMode: VrModeState? = null,
+    /** 底栏一键开关 VR。 */
+    onVrToggle: (() -> Unit)? = null,
+    /** 窄屏底栏的「更多」，见 [PlayerMoreMenu]。 */
+    isMoreMenuOpen: Boolean = false,
+    onMoreMenuOpenChange: (Boolean) -> Unit = {},
     onToggleFullscreen: () -> Unit,
+    /** 独立窗口的面板尺寸由系统窗口管理器决定，不给全屏键。 */
+    showFullscreenToggle: Boolean = true,
+    /** 内嵌详情页把播放键放进紧凑底栏，避免和中央播放键重复占空间。 */
+    isPlaying: Boolean = false,
+    onPlayPause: () -> Unit = {},
+    /** 内嵌详情页的顶栏只留返回与设置；音轨、统计放进「更多」。 */
+    onTracksClick: (() -> Unit)? = null,
+    onStatsClick: (() -> Unit)? = null,
+    /** 内嵌在视频详情页时只让开左右系统手势区；底边不是屏幕底边，不能再垫导航栏高度。 */
+    embedded: Boolean = false,
     modifier: Modifier = Modifier,
     onScrubbingChange: (Boolean) -> Unit = {},
+    /** 进度条本身的拖动目标，供外部生成帧预览；松手时为 null。 */
+    onScrubPreview: (Long?) -> Unit = {},
     /** 当前音量，0 即静音；为 null 时不给音量键与滑块（移动端，或平台没有可调的音量）。 */
     volume: Float? = null,
     onVolumeChange: (Float) -> Unit = {},
@@ -574,51 +638,84 @@ internal fun PlayerBottomBar(
 ) {
     var scrubPositionMillis by remember { mutableStateOf<Long?>(null) }
     val shownPosition = scrubPositionMillis ?: previewPositionMillis ?: positionMillis
+    val compactRow = compactWidth || embedded
+    val iconContainer = if (embedded) CompactPlayerIconButtonSize else null
+    val iconSize = if (embedded) 20.dp else 24.dp
+    val timeStyle = if (embedded) {
+        MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
+    } else {
+        TimeTextStyle()
+    }
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .background(Brush.verticalGradient(BottomScrim))
             .windowInsetsPadding(
-                WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+                WindowInsets.safeDrawing.only(
+                    if (embedded) {
+                        WindowInsetsSides.Horizontal
+                    } else {
+                        WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
+                    },
+                ),
             )
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = if (isLandscape) 8.dp else 12.dp),
+            .padding(
+                start = if (embedded) 12.dp else 16.dp,
+                end = if (embedded) 10.dp else 16.dp,
+                top = if (embedded) 2.dp else 8.dp,
+                bottom = if (embedded) EmbeddedSeekBarHeight else if (isLandscape) 8.dp else 12.dp,
+            ),
     ) {
-        PlayerSeekBar(
-            positionMillis = positionMillis,
-            previewMillis = previewPositionMillis,
-            durationMillis = durationMillis,
-            bufferedPositionMillis = bufferedPositionMillis,
-            onSeek = onSeek,
-            thumbOnHoverOnly = thumbOnHoverOnly,
-            onScrub = { target ->
-                val wasScrubbing = scrubPositionMillis != null
-                scrubPositionMillis = target
-                if (wasScrubbing != (target != null)) onScrubbingChange(target != null)
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.safeGestures.only(WindowInsetsSides.Horizontal)),
-        )
-        Spacer(Modifier.height(4.dp))
+        if (!embedded) {
+            PlayerSeekBar(
+                positionMillis = positionMillis,
+                previewMillis = previewPositionMillis,
+                seekPreview = seekPreview,
+                durationMillis = durationMillis,
+                bufferedPositionMillis = bufferedPositionMillis,
+                onSeek = onSeek,
+                thumbOnHoverOnly = thumbOnHoverOnly,
+                relativeTouchScrub = true,
+                onScrub = { target ->
+                    val wasScrubbing = scrubPositionMillis != null
+                    scrubPositionMillis = target
+                    onScrubPreview(target)
+                    if (wasScrubbing != (target != null)) onScrubbingChange(target != null)
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.safeGestures.only(WindowInsetsSides.Horizontal)),
+            )
+            Spacer(Modifier.height(4.dp))
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                if (embedded) {
+                    PlayerIconButton(
+                        icon = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        label = if (isPlaying) tr("暂停", "Pause", "一時停止", "일시 중지", "暫停") else tr("播放", "Play", "再生", "재생", "播放"),
+                        onClick = onPlayPause,
+                        containerSize = iconContainer,
+                        iconSize = iconSize,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                }
                 // 换集在时间前面，照多数播放器底栏的排法。没有上一集或下一集时禁用而不是隐藏，时间不会左右跳
-                if (showEpisodeSkip) {
+                if (showEpisodeSkip && !embedded) {
                     PlayerIconButton(icon = Icons.Filled.SkipPrevious, label = tr("上一集", "Previous episode", "前のエピソード", "이전 에피소드", "上一集"), onClick = onPrevious, enabled = hasPrevious)
                     PlayerIconButton(icon = Icons.Filled.SkipNext, label = tr("下一集", "Next episode", "次のエピソード", "다음 에피소드", "下一集"), onClick = onNext, enabled = hasNext)
                     Spacer(Modifier.width(8.dp))
                 }
-                // 照 YouTube 放在换集之后、时间之前，右边一组的位置不变
-                if (volume != null) {
+                // 照 YouTube 放在换集之后、时间之前，右边一组的位置不变。窄屏收进「更多」：
+                // 静音键也要占一格，加了 VR 之后一行放不下
+                if (volume != null && !compactRow) {
                     PlayerVolumeControl(
                         volume = volume,
-                        // 窄窗口只留静音键，滚轮在键上照样能调
-                        showSlider = !compactWidth,
                         onVolumeChange = onVolumeChange,
                         onToggleMute = onToggleMute,
                         onDraggingChange = onVolumeDraggingChange,
@@ -627,53 +724,348 @@ internal fun PlayerBottomBar(
                 }
                 Text(
                     text = formatTime(shownPosition),
-                    style = TimeTextStyle(),
+                    style = timeStyle,
                     color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = " / ${formatTime(durationMillis)}",
-                    style = TimeTextStyle(),
+                    style = timeStyle,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 
-            if (playbackSpeed != null) {
-                // 浮层锚在这个 Box 上，出现在按钮正上方
-                Box {
-                    PlayerChipButton(
-                        text = formatSpeed(playbackSpeed),
-                        onClick = { onSpeedPopupOpenChange(!isSpeedPopupOpen) },
-                        modifier = Modifier.semantics { contentDescription = tr("倍速 ${formatSpeed(playbackSpeed)}", "Speed ${formatSpeed(playbackSpeed)}", "再生速度 ${formatSpeed(playbackSpeed)}", "재생 속도 ${formatSpeed(playbackSpeed)}", "倍速 ${formatSpeed(playbackSpeed)}") },
-                    )
-                    if (isSpeedPopupOpen) {
-                        SpeedPopup(
+            if (compactRow) {
+                // 窄屏只把最常用的两枚留在栏内，其余进「更多」：360dp 竖屏里时间、
+                // 倍速、选集、VR、旋转、全屏同时排一行会把时间挤到换行
+                if (qualityOptions.isNotEmpty() || playbackSpeed != null || showEpisodes ||
+                    (vrMode != null && onVrToggle != null) || volume != null ||
+                    onTracksClick != null || onStatsClick != null
+                ) {
+                    Box {
+                        PlayerIconButton(
+                            icon = Icons.Filled.MoreVert,
+                            label = tr("更多", "More", "その他", "더 보기", "更多"),
+                            onClick = { onMoreMenuOpenChange(true) },
+                            // VR 开着时入口藏进菜单，按开启态高亮，免得看不出正在生效
+                            active = vrMode?.enabled == true,
+                            containerSize = iconContainer,
+                            iconSize = iconSize,
+                        )
+                        PlayerMoreMenu(
+                            expanded = isMoreMenuOpen,
+                            onDismiss = { onMoreMenuOpenChange(false) },
                             playbackSpeed = playbackSpeed,
                             onSpeedChange = onSpeedChange,
-                            onDismiss = { onSpeedPopupOpenChange(false) },
+                            qualityOptions = qualityOptions,
+                            currentQuality = currentQuality,
+                            onQualityChange = onQualityChange,
+                            showEpisodes = showEpisodes,
+                            onEpisodesClick = onEpisodesClick,
+                            vrMode = vrMode,
+                            onVrToggle = onVrToggle,
+                            volume = volume,
+                            onToggleMute = onToggleMute,
+                            onTracksClick = onTracksClick,
+                            onStatsClick = onStatsClick,
                         )
                     }
                 }
-            }
-            if (showEpisodes) {
-                // 窄窗口只留图标，名字在提示里：带字的这一格约 80dp，省下的地方让旋转按钮常驻，
-                // 360dp 的手机竖屏里时间、倍速、选集、旋转、全屏才排得下
-                if (compactWidth) {
-                    PlayerIconButton(icon = Icons.Outlined.VideoLibrary, label = tr("选集", "Playlist", "再生リスト", "재생 목록", "選集"), onClick = onEpisodesClick)
-                } else {
+            } else {
+                if (qualityOptions.isNotEmpty()) {
+                    Box {
+                        PlayerChipButton(
+                            text = currentQuality.orEmpty().qualityLabel,
+                            icon = Icons.Outlined.HighQuality,
+                            onClick = { onQualityPopupOpenChange(!isQualityPopupOpen) },
+                            modifier = Modifier.semantics {
+                                contentDescription = tr("清晰度 ${currentQuality.orEmpty().qualityLabel}", "Quality ${currentQuality.orEmpty().qualityLabel}", "画質 ${currentQuality.orEmpty().qualityLabel}", "화질 ${currentQuality.orEmpty().qualityLabel}", "畫質 ${currentQuality.orEmpty().qualityLabel}")
+                            },
+                        )
+                        if (isQualityPopupOpen) {
+                            QualityPopup(
+                                options = qualityOptions,
+                                currentQuality = currentQuality,
+                                onQualityChange = onQualityChange,
+                                onDismiss = { onQualityPopupOpenChange(false) },
+                            )
+                        }
+                    }
+                }
+                if (playbackSpeed != null) {
+                    // 浮层锚在这个 Box 上，出现在按钮正上方
+                    Box {
+                        PlayerChipButton(
+                            text = formatSpeed(playbackSpeed),
+                            onClick = { onSpeedPopupOpenChange(!isSpeedPopupOpen) },
+                            modifier = Modifier.semantics { contentDescription = tr("倍速 ${formatSpeed(playbackSpeed)}", "Speed ${formatSpeed(playbackSpeed)}", "再生速度 ${formatSpeed(playbackSpeed)}", "재생 속도 ${formatSpeed(playbackSpeed)}", "倍速 ${formatSpeed(playbackSpeed)}") },
+                        )
+                        if (isSpeedPopupOpen) {
+                            SpeedPopup(
+                                playbackSpeed = playbackSpeed,
+                                onSpeedChange = onSpeedChange,
+                                onDismiss = { onSpeedPopupOpenChange(false) },
+                            )
+                        }
+                    }
+                }
+                if (showEpisodes) {
                     PlayerChipButton(text = tr("选集", "Playlist", "再生リスト", "재생 목록", "選集"), icon = Icons.Outlined.VideoLibrary, onClick = onEpisodesClick)
+                }
+                // VR 原先只藏在播放设置里；看 VR 片时这是最常用的开关，放到拇指够得到的底栏。
+                // 开启后按钮高亮，再点一次退出，和底部「退出 VR」胶囊功能一致。
+                if (vrMode != null && onVrToggle != null) {
+                    PlayerIconButton(
+                        icon = Icons.Filled.ViewInAr,
+                        label = if (vrMode.enabled) tr("退出 VR", "Exit VR", "VR を終了", "VR 종료", "退出 VR") else tr("开启 VR 视角", "Turn on VR view", "VR ビューをオン", "VR 시점 켜기", "開啟 VR 視角"),
+                        onClick = onVrToggle,
+                        active = vrMode.enabled,
+                    )
                 }
             }
             // 一次转 90 度，与 R 键相同。原先在播放设置里列四个角度，要转画面得先开面板，
             // 桌面上转了窗口还跟着对调，这一步该是顺手就点的
-            if (onRotate != null) {
+            if (onRotate != null && !embedded) {
                 PlayerIconButton(icon = Icons.Filled.Rotate90DegreesCw, label = tr("顺时针旋转 90 度", "Rotate 90° clockwise", "右に90度回転", "시계 방향으로 90도 회전", "順時針旋轉 90 度"), onClick = onRotate)
             }
-            PlayerIconButton(
-                icon = if (isFullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
-                label = if (isFullscreen) tr("退出全屏", "Exit fullscreen", "全画面を終了", "전체 화면 종료", "結束全螢幕") else tr("全屏", "Fullscreen", "全画面", "전체 화면", "全螢幕"),
-                onClick = onToggleFullscreen,
+            if (showFullscreenToggle) {
+                PlayerIconButton(
+                    icon = if (isFullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
+                    label = if (isFullscreen) tr("退出全屏", "Exit fullscreen", "全画面を終了", "전체 화면 종료", "結束全螢幕") else tr("全屏", "Fullscreen", "全画面", "전체 화면", "全螢幕"),
+                    onClick = onToggleFullscreen,
+                    containerSize = iconContainer,
+                    iconSize = iconSize,
+                )
+            }
+        }
+    }
+}
+
+/** 窄屏「更多」里的一项。 */
+private class PlayerMoreAction(
+    val icon: ImageVector,
+    val label: String,
+    val value: String? = null,
+    val checked: Boolean = false,
+    /** 倍速、清晰度要换到第二级，菜单保持打开。 */
+    val keepMenuOpen: Boolean = false,
+    val onClick: () -> Unit,
+)
+
+/** 菜单第二级里滑块那一行的宽度，够放下 0.5×–3.5× 又不超出菜单的最大宽度。 */
+private val SpeedMenuWidth = 264.dp
+
+/**
+ * 窄屏底栏的「更多」：竖屏一行放不下的倍速、选集、VR 与静音都收在这里，栏内只留旋转与全屏。
+ *
+ * 倍速与清晰度有第二级：菜单里换成滑块或档位列表，不另叠一层 Popup——两层弹层同帧切换时
+ * 焦点与外部点击的先后不好保证，还会闪一下。返回靠第一行的箭头，退出菜单靠点外面。
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun PlayerMoreMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    playbackSpeed: Float?,
+    onSpeedChange: (Float) -> Unit,
+    qualityOptions: List<String>,
+    currentQuality: String?,
+    onQualityChange: (String) -> Unit,
+    showEpisodes: Boolean,
+    onEpisodesClick: () -> Unit,
+    vrMode: VrModeState?,
+    onVrToggle: (() -> Unit)?,
+    volume: Float?,
+    onToggleMute: () -> Unit,
+    onTracksClick: (() -> Unit)? = null,
+    onStatsClick: (() -> Unit)? = null,
+) {
+    var showSpeed by remember { mutableStateOf(false) }
+    var showQuality by remember { mutableStateOf(false) }
+    // 收起时回到第一级：下次打开不该停在上次的滑块上
+    LaunchedEffect(expanded) {
+        if (!expanded) {
+            showSpeed = false
+            showQuality = false
+        }
+    }
+
+    PikoDropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        if (showSpeed) {
+            DropdownMenuItem(
+                text = { Text(tr("倍速", "Speed", "再生速度", "재생 속도", "倍速")) },
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                shape = menuItemShape(0, 1),
+                onClick = { showSpeed = false },
             )
+            Row(
+                modifier = Modifier.width(SpeedMenuWidth).padding(start = 8.dp, end = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = formatSpeed(playbackSpeed ?: 1f),
+                    style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.primary,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .clip(MaterialTheme.shapes.small)
+                        .clickable(onClickLabel = tr("恢复 1x", "Reset to 1x", "1倍速に戻す", "1배속으로 복원", "還原為 1x")) { onSpeedChange(1f) }
+                        .widthIn(min = 56.dp)
+                        .padding(vertical = 12.dp),
+                )
+                Box(Modifier.weight(1f)) {
+                    SpeedSlider(playbackSpeed ?: 1f, onSpeedChange)
+                }
+            }
+        } else if (showQuality) {
+            DropdownMenuItem(
+                text = { Text(tr("清晰度", "Quality", "画質", "화질", "畫質")) },
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                shape = menuItemShape(0, qualityOptions.size + 1),
+                onClick = { showQuality = false },
+            )
+            qualityOptions.forEachIndexed { index, option ->
+                DropdownMenuItem(
+                    text = { Text(option.qualityLabel) },
+                    trailingIcon = if (option == currentQuality) {
+                        {
+                            Icon(
+                                imageVector = Icons.Outlined.Check,
+                                contentDescription = tr("当前", "Current", "現在", "현재", "目前"),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    shape = menuItemShape(index + 1, qualityOptions.size + 1),
+                    onClick = {
+                        onQualityChange(option)
+                        onDismiss()
+                    },
+                )
+            }
+        } else {
+            val actions = buildList {
+                if (qualityOptions.isNotEmpty()) {
+                    add(
+                        PlayerMoreAction(
+                            icon = Icons.Outlined.HighQuality,
+                            label = tr("清晰度", "Quality", "画質", "화질", "畫質"),
+                            value = currentQuality.orEmpty().qualityLabel,
+                            keepMenuOpen = true,
+                            onClick = {
+                                showSpeed = false
+                                showQuality = true
+                            },
+                        ),
+                    )
+                }
+                if (playbackSpeed != null) {
+                    add(
+                        PlayerMoreAction(
+                            icon = Icons.Outlined.Speed,
+                            label = tr("倍速", "Speed", "再生速度", "재생 속도", "倍速"),
+                            value = formatSpeed(playbackSpeed),
+                            keepMenuOpen = true,
+                            onClick = {
+                                showQuality = false
+                                showSpeed = true
+                            },
+                        ),
+                    )
+                }
+                if (showEpisodes) {
+                    add(
+                        PlayerMoreAction(
+                            icon = Icons.Outlined.VideoLibrary,
+                            label = tr("选集", "Playlist", "再生リスト", "재생 목록", "選集"),
+                            onClick = onEpisodesClick,
+                        ),
+                    )
+                }
+                if (onTracksClick != null) {
+                    add(
+                        PlayerMoreAction(
+                            icon = Icons.Outlined.Subtitles,
+                            label = tr("音轨与字幕", "Audio and subtitles", "音声と字幕", "오디오 및 자막", "音軌與字幕"),
+                            onClick = onTracksClick,
+                        ),
+                    )
+                }
+                if (onStatsClick != null) {
+                    add(
+                        PlayerMoreAction(
+                            icon = Icons.Outlined.Info,
+                            label = tr("详细信息", "Details", "詳細情報", "세부 정보", "詳細資訊"),
+                            onClick = onStatsClick,
+                        ),
+                    )
+                }
+                if (vrMode != null && onVrToggle != null) {
+                    add(
+                        PlayerMoreAction(
+                            icon = Icons.Filled.ViewInAr,
+                            label = if (vrMode.enabled) {
+                                tr("退出 VR", "Exit VR", "VR を終了", "VR 종료", "退出 VR")
+                            } else {
+                                tr("开启 VR 视角", "Turn on VR view", "VR ビューをオン", "VR 시점 켜기", "開啟 VR 視角")
+                            },
+                            checked = vrMode.enabled,
+                            onClick = onVrToggle,
+                        ),
+                    )
+                }
+                if (volume != null) {
+                    val muted = volume <= 0f
+                    add(
+                        PlayerMoreAction(
+                            icon = if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                            label = if (muted) tr("取消静音", "Unmute", "ミュートを解除", "음소거 해제", "取消靜音") else tr("静音", "Mute", "ミュート", "음소거", "靜音"),
+                            onClick = onToggleMute,
+                        ),
+                    )
+                }
+            }
+            actions.forEachIndexed { index, action ->
+                DropdownMenuItem(
+                    text = { Text(action.label) },
+                    leadingIcon = { Icon(action.icon, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                    trailingIcon = when {
+                        action.value != null -> {
+                            {
+                                Text(
+                                    text = action.value,
+                                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        action.checked -> {
+                            {
+                                Icon(
+                                    imageVector = Icons.Outlined.Check,
+                                    contentDescription = tr("当前", "Current", "現在", "현재", "目前"),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                        else -> null
+                    },
+                    shape = menuItemShape(index, actions.size),
+                    onClick = {
+                        if (!action.keepMenuOpen) onDismiss()
+                        action.onClick()
+                    },
+                )
+            }
         }
     }
 }
@@ -688,7 +1080,6 @@ internal fun PlayerBottomBar(
 @Composable
 private fun PlayerVolumeControl(
     volume: Float,
-    showSlider: Boolean,
     onVolumeChange: (Float) -> Unit,
     onToggleMute: () -> Unit,
     onDraggingChange: (Boolean) -> Unit,
@@ -724,10 +1115,8 @@ private fun PlayerVolumeControl(
             onClick = onToggleMute,
             shortcut = "M",
         )
-        if (showSlider) {
-            Spacer(Modifier.width(4.dp))
-            PlayerVolumeSlider(volume = volume, onVolumeChange = onVolumeChange, onDraggingChange = onDraggingChange)
-        }
+        Spacer(Modifier.width(4.dp))
+        PlayerVolumeSlider(volume = volume, onVolumeChange = onVolumeChange, onDraggingChange = onDraggingChange)
     }
 }
 
@@ -846,6 +1235,43 @@ private val VolumeBubbleDrop = 12.dp
 private const val VOLUME_LOW_THRESHOLD = 0.5f
 
 /**
+ * 清晰度浮层：贴在底栏的画质按钮上方，只列云视频服务端可见、已有直链的转码档。
+ * 与官方一致，当前档带勾选；选中后立即换流并保留播放位置。
+ */
+@Composable
+private fun QualityPopup(
+    options: List<String>,
+    currentQuality: String?,
+    onQualityChange: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    PikoDropdownMenu(expanded = true, onDismissRequest = onDismiss) {
+        options.forEachIndexed { index, option ->
+            DropdownMenuItem(
+                text = { Text(option.qualityLabel) },
+                trailingIcon = if (option == currentQuality) {
+                    {
+                        Icon(
+                            imageVector = Icons.Outlined.Check,
+                            contentDescription = tr("当前", "Current", "現在", "현재", "目前"),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                } else {
+                    null
+                },
+                shape = menuItemShape(index, options.size),
+                onClick = {
+                    onQualityChange(option)
+                    onDismiss()
+                },
+            )
+        }
+    }
+}
+
+/**
  * 倍速的浮动滑块：贴在「1x」按钮正上方，只有当前值与一条滑块，点数值回到 1x。
  * 不用面板：调倍速时要看着画面，横屏的侧边面板与竖屏的底部面板都会盖住一大块。常用预设在右上角的播放设置里。
  */
@@ -945,10 +1371,13 @@ private fun PlayerChipButton(
  * 压在画面上又粗又闷。细轨道不在 M3 滑块的规格里，是视频播放器的通行做法。已播放段不用波浪：
  * M3 的波浪是进度指示器表示「过程在进行」的外观，滑块没有这一项；克制版也试过，在画面上仍然显得多余。
  * [thumbOnHoverOnly] 时手柄平时隐藏、悬停才出现（鼠标）；触屏没有悬停，手柄一直显示，否则看不出能拖。
+ * [edgeAligned] 让轨道贴住画面底边，[emphasized] 控制收起态的淡化与细线；圆点始终以轨道中心线为圆心。
  *
  * 不用 Material 的 Slider：换手柄与轨道的重载两端没有交集（Android 的 1.5.0-alpha28 与桌面的
- * 1.12.0-alpha03 各缺一半），手柄固定是 44dp 高的竖条，配不了细轨道。手势自己接：按下即跳到该处，
- * 拖动期间只预览时间，松手才 seek，网络流每次 seek 都要重开 range 请求，跟手 seek 会连续打断缓冲。
+ * 1.12.0-alpha03 各缺一半），手柄固定是 44dp 高的竖条，配不了细轨道。手势自己接：按下不立刻跳，
+ * 拖动期间只预览目标，松手才 seek，网络流每次 seek 都要重开 range 请求，跟手 seek 会连续打断缓冲。
+ * [relativeTouchScrub] 让触屏从按下处开始按位移进退，拖动距离与轨道上的进度移动一一对应；
+ * 鼠标与轻点仍按绝对位置。
  * 读屏的进度与「设置进度」动作也自己补上。桌面上鼠标悬停在轨道上时，指针上方显示该处的时间。
  */
 @Composable
@@ -962,6 +1391,17 @@ internal fun PlayerSeekBar(
     onScrub: (Long?) -> Unit = {},
     // 在别处拖动进度（播放器画面上的横滑）时的目标处：手柄与时间气泡照拖动进度条本身的样子显示在这里
     previewMillis: Long? = null,
+    /** 拖动或画面横滑时显示的当前帧；悬停仍只显示时间。 */
+    seekPreview: SeekPreviewFrame? = null,
+    /** 贴住画面底边画：轨道落在布局最下方，展开态的圆点允许向画面外轻微溢出。 */
+    edgeAligned: Boolean = false,
+    /** 控制层是否展开。收起时轨道更细、更淡，让进度让回画面。 */
+    emphasized: Boolean = true,
+    /**
+     * 触屏按住轨道后横向拖动时，以按下时的进度为起点按位移进退，划过轨道的比例就是进度前进的比例。
+     * 鼠标不受影响，照旧拖到哪跳到哪；轻点松手也仍跳到点下的位置。信息流的切片进度条保持绝对拖动。
+     */
+    relativeTouchScrub: Boolean = false,
 ) {
     var dragFraction by remember { mutableStateOf<Float?>(null) }
     var hoverFraction by remember { mutableStateOf<Float?>(null) }
@@ -990,15 +1430,37 @@ internal fun PlayerSeekBar(
     val isFocused by focusInteraction.collectIsFocusedAsState()
     val isEngaged = scrubFraction != null || hoverFraction != null || isFocused
     val scheme = MaterialTheme.colorScheme
-    val trackColors = SeekTrackColors(
-        active = scheme.primary,
-        inactive = scheme.onSurface.copy(alpha = INACTIVE_TRACK_ALPHA),
-        buffered = scheme.onSurface.copy(alpha = BUFFERED_TRACK_ALPHA),
-    )
     val motion = MaterialTheme.motionScheme
-    val thickness by animateDpAsState(if (isEngaged) SeekTrackEngagedThickness else SeekTrackThickness, motion.fastSpatialSpec())
+    val idle = edgeAligned && !emphasized && scrubFraction == null && hoverFraction == null && !isFocused
+    val activeColor by animateColorAsState(
+        if (emphasized) scheme.primary else scheme.onSurface.copy(alpha = IDLE_ACTIVE_TRACK_ALPHA),
+        motion.fastEffectsSpec(),
+        label = "seek-active-color",
+    )
+    val inactiveColor by animateColorAsState(
+        scheme.onSurface.copy(alpha = if (emphasized) INACTIVE_TRACK_ALPHA else IDLE_INACTIVE_TRACK_ALPHA),
+        motion.fastEffectsSpec(),
+        label = "seek-inactive-color",
+    )
+    val bufferedColorValue by animateColorAsState(
+        scheme.onSurface.copy(alpha = if (emphasized) BUFFERED_TRACK_ALPHA else IDLE_BUFFERED_TRACK_ALPHA),
+        motion.fastEffectsSpec(),
+        label = "seek-buffered-color",
+    )
+    val trackColors = SeekTrackColors(
+        active = activeColor,
+        inactive = inactiveColor,
+        buffered = bufferedColorValue,
+    )
+    val restingThickness = if (idle) EdgeIdleTrackThickness else SeekTrackThickness
+    val thickness by animateDpAsState(
+        if (isEngaged) SeekTrackEngagedThickness else restingThickness,
+        motion.fastSpatialSpec(),
+    )
+    val showThumb = !edgeAligned || emphasized || isEngaged
     val thumbRadius by animateDpAsState(
         when {
+            !showThumb -> 0.dp
             scrubFraction != null -> SeekThumbDraggingRadius
             // 键盘停在进度条上时手柄要露出来，否则看不出焦点在这里、方向键会动它
             thumbOnHoverOnly && hoverFraction == null && !isFocused -> 0.dp
@@ -1008,55 +1470,85 @@ internal fun PlayerSeekBar(
     )
     val positionText = formatTime((fraction * durationMillis).toLong())
     val durationText = formatTime(durationMillis)
+    val currentPositionMillis by rememberUpdatedState(positionMillis)
     val currentDurationMillis by rememberUpdatedState(durationMillis)
     val currentOnSeek by rememberUpdatedState(onSeek)
     val currentOnScrub by rememberUpdatedState(onScrub)
 
-    fun commitSeek(target: Float) {
-        val millis = (target * currentDurationMillis).toLong()
-        pendingSeekMillis = millis
-        currentOnSeek(millis)
+    fun commitSeekMillis(millis: Long) {
+        val clamped = millis.coerceIn(0L, currentDurationMillis.coerceAtLeast(0L))
+        pendingSeekMillis = clamped
+        currentOnSeek(clamped)
+    }
+
+    fun commitSeek(target: Float) = commitSeekMillis((target * currentDurationMillis).toLong())
+
+    fun publishScrub(millis: Long) {
+        val duration = currentDurationMillis.coerceAtLeast(0L)
+        val clamped = millis.coerceIn(0L, duration)
+        dragFraction = if (duration > 0L) clamped.toFloat() / duration else 0f
+        currentOnScrub(clamped)
     }
 
     // 方向键一步 SEEK_STEP_MILLIS，与播放器其余地方的进退同一步长，每按一下即提交，相当于拖动后松手。
     // 连按时从上一步的目标接着算，位置回报还没跟上也不会原地打转
     fun stepBy(deltaMillis: Long): Boolean {
         if (!enabled) return false
-        val base = pendingSeekMillis ?: positionMillis
+        val base = pendingSeekMillis ?: currentPositionMillis
         commitSeek(fractionOf(base + deltaMillis))
         return true
     }
 
     val focusRingColor = scheme.secondary
 
-    BoxWithConstraints(modifier = modifier.height(SeekBarHeight)) {
+    BoxWithConstraints(modifier = modifier.height(if (edgeAligned) EmbeddedSeekBarHeight else SeekBarHeight)) {
         Box(
             Modifier
                 .fillMaxWidth()
                 // 布局仍占 SeekBarHeight，接触摸的这一层撑到 48dp、上下各溢出一截，轨道画在正中不挪位置。
                 // 不能指望 Compose 的最小触控区自动外扩：它只在别处都没接住时才生效，而进度条底下铺着整屏的手势层
-                .requiredHeight(SeekTouchHeight)
+                .requiredHeight(if (edgeAligned) EmbeddedSeekBarHeight else SeekTouchHeight)
                 .handCursor(enabled)
-                // 按下即跳到该处并开始拖动，松手才真正 seek
+                // 按下不立刻跳；拖动期间只预览目标，松手才真正 seek。触屏横滑按位移进退，见 relativeTouchScrub。
                 .pointerInput(enabled) {
                     if (!enabled) return@pointerInput
                     val inset = SeekThumbDraggingRadius.toPx()
                     awaitEachGesture {
                         val down = awaitFirstDown()
                         down.consume()
-                        fun follow(x: Float) {
-                            val target = seekFractionAt(x, size.width.toFloat(), inset)
-                            dragFraction = target
-                            currentOnScrub((target * currentDurationMillis).toLong())
-                        }
-                        follow(down.position.x)
+                        val widthPx = size.width.toFloat()
+                        val trackWidthPx = (widthPx - 2 * inset).coerceAtLeast(1f)
+                        val relative = relativeTouchScrub && down.type != PointerType.Mouse
+                        val baseMillis = (pendingSeekMillis ?: currentPositionMillis)
+                            .coerceIn(0L, currentDurationMillis.coerceAtLeast(0L))
+                        var moved = false
+                        var lastTargetMillis = baseMillis
                         while (true) {
                             val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
                             if (!change.pressed) break
-                            follow(change.position.x)
+                            val deltaX = change.position.x - down.position.x
+                            if (!moved && abs(deltaX) > viewConfiguration.touchSlop) moved = true
+                            if (moved) {
+                                lastTargetMillis = if (relative) {
+                                    relativeSeekTargetMillis(
+                                        baseMillis = baseMillis,
+                                        deltaX = deltaX,
+                                        trackWidthPx = trackWidthPx,
+                                        durationMillis = currentDurationMillis,
+                                    )
+                                } else {
+                                    (seekFractionAt(change.position.x, widthPx, inset) * currentDurationMillis).toLong()
+                                }
+                                publishScrub(lastTargetMillis)
+                            }
                             change.consume()
                         }
-                        dragFraction?.let(::commitSeek)
+                        // 没越过触摸阈值的轻点仍跳到点下的位置；越过阈值后提交横滑得到的目标
+                        if (moved) {
+                            commitSeekMillis(lastTargetMillis)
+                        } else {
+                            commitSeekMillis((seekFractionAt(down.position.x, widthPx, inset) * currentDurationMillis).toLong())
+                        }
                         dragFraction = null
                         currentOnScrub(null)
                     }
@@ -1084,6 +1576,7 @@ internal fun PlayerSeekBar(
                         thumbRadius = thumbRadius.toPx(),
                         inset = SeekThumbDraggingRadius.toPx(),
                         focusRing = if (isFocused) focusRingColor else null,
+                        bottomAligned = edgeAligned,
                     )
                 }
                 // M3 滑块的键盘约定：Tab 停到手柄上，方向键调值。在播放器与信息流里，上级根节点的
@@ -1118,27 +1611,103 @@ internal fun PlayerSeekBar(
             val inset = with(density) { SeekThumbDraggingRadius.toPx() }
             val trackWidthPx = constraints.maxWidth - 2 * inset
             val anchorPx = inset + shown * trackWidthPx
-            val gapPx = with(density) { 2.dp.roundToPx() }
             val dragging = scrubFraction != null
-            Surface(
-                shape = MaterialTheme.shapes.small,
-                // 拖动时是要跳过去的位置，用主题色强调；悬停只是看看，用中性的反色
-                color = if (dragging) scheme.primary else scheme.inverseSurface,
-                contentColor = if (dragging) scheme.onPrimary else scheme.inverseOnSurface,
-                modifier = Modifier.layout { measurable, constraints ->
-                    val placeable = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
-                    val maxX = (constraints.maxWidth - placeable.width).coerceAtLeast(0)
-                    val x = (anchorPx - placeable.width / 2f).roundToInt().coerceIn(0, maxX)
-                    layout(0, 0) { placeable.place(x, -placeable.height - gapPx) }
-                },
-            ) {
-                Text(
-                    text = formatTime((shown * durationMillis).toLong()),
-                    style = TimeTextStyle(),
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            val timeText = formatTime((shown * durationMillis).toLong())
+            val preview = seekPreview?.takeIf { dragging }
+            if (preview != null) {
+                SeekPreviewBubble(
+                    frame = preview,
+                    timeText = timeText,
+                    anchorPx = anchorPx,
+                    barWidthPx = constraints.maxWidth,
+                    gapPx = with(density) { 6.dp.roundToPx() },
+                    liftPx = with(density) { if (edgeAligned) 56.dp.roundToPx() else 0 },
+                    compact = edgeAligned,
                 )
+            } else {
+                val gapPx = with(density) { 2.dp.roundToPx() }
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    // 拖动时是要跳过去的位置，用主题色强调；悬停只是看看，用中性的反色
+                    color = if (dragging) scheme.primary else scheme.inverseSurface,
+                    contentColor = if (dragging) scheme.onPrimary else scheme.inverseOnSurface,
+                    modifier = Modifier.layout { measurable, constraints ->
+                        // 进度条本身只有 14dp 高；气泡要按完整文字高度测量，否则文字会被压扁裁掉。
+                        val placeable = measurable.measure(
+                            constraints.copy(minWidth = 0, minHeight = 0, maxHeight = Constraints.Infinity),
+                        )
+                        val maxX = (constraints.maxWidth - placeable.width).coerceAtLeast(0)
+                        val x = (anchorPx - placeable.width / 2f).roundToInt().coerceIn(0, maxX)
+                        layout(0, 0) { placeable.place(x, -placeable.height - gapPx) }
+                    },
+                ) {
+                    Text(
+                        text = timeText,
+                        style = TimeTextStyle(),
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
             }
+        }
+    }
+}
+
+/**
+ * 拖动时贴在进度条上方的预览卡。时间压在画面左下角，不再另起一枚气泡，
+ * 既保留读数又少占一截高度。两边按进度条宽度钳制，拖到尽头也不会探出画面。
+ */
+@Composable
+private fun SeekPreviewBubble(
+    frame: SeekPreviewFrame,
+    timeText: String,
+    anchorPx: Float,
+    barWidthPx: Int,
+    gapPx: Int,
+    liftPx: Int,
+    compact: Boolean,
+) {
+    val aspect = frame.aspectRatio.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.45f, 2.6f) ?: (16f / 9f)
+    val maxWidth = if (compact) 132f else 176f
+    val maxHeight = if (compact) 74f else 112f
+    val cardWidth = if (aspect >= maxWidth / maxHeight) maxWidth else maxHeight * aspect
+    val cardHeight = cardWidth / aspect
+    val shape = RoundedCornerShape(10.dp)
+    Surface(
+        shape = shape,
+        color = Color.Black,
+        contentColor = Color.White,
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+        shadowElevation = 8.dp,
+        modifier = Modifier.layout { measurable, constraints ->
+            val placeable = measurable.measure(
+                constraints.copy(minWidth = 0, minHeight = 0, maxHeight = Constraints.Infinity),
+            )
+            val maxX = (barWidthPx - placeable.width).coerceAtLeast(0)
+            val x = (anchorPx - placeable.width / 2f).roundToInt().coerceIn(0, maxX)
+            layout(0, 0) { placeable.place(x, -placeable.height - gapPx - liftPx) }
+        },
+    ) {
+        Box(Modifier.width(cardWidth.dp).height(cardHeight.dp)) {
+            Image(
+                bitmap = frame.image,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            Text(
+                text = timeText,
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onPrimary,
+                maxLines = 1,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.94f))
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            )
         }
     }
 }
@@ -1146,6 +1715,18 @@ internal fun PlayerSeekBar(
 /** 指针横坐标对应的进度。两端各让出手柄放大后的半径，拖到头时手柄不出界。 */
 private fun seekFractionAt(x: Float, width: Float, inset: Float): Float =
     ((x - inset) / (width - 2 * inset).coerceAtLeast(1f)).coerceIn(0f, 1f)
+
+/** 触屏在进度条上横滑的落点：从按下时的进度起算，手指划过轨道的比例就是进度前进的比例。 */
+internal fun relativeSeekTargetMillis(
+    baseMillis: Long,
+    deltaX: Float,
+    trackWidthPx: Float,
+    durationMillis: Long,
+): Long {
+    val duration = durationMillis.coerceAtLeast(0L)
+    val deltaMillis = (deltaX / trackWidthPx.coerceAtLeast(1f) * duration.toFloat()).toLong()
+    return (baseMillis + deltaMillis).coerceIn(0L, duration)
+}
 
 private class SeekTrackColors(val active: Color, val inactive: Color, val buffered: Color)
 
@@ -1161,8 +1742,10 @@ private fun DrawScope.drawSeekTrack(
     thumbRadius: Float,
     inset: Float,
     focusRing: Color?,
+    bottomAligned: Boolean = false,
 ) {
-    val centerY = size.height / 2
+    // 贴底时轨道下沿压住画面底边；手柄以轨道为圆心，下半圆允许溢出画面。
+    val centerY = if (bottomAligned) size.height - thickness / 2 else size.height / 2
     val start = inset
     val end = size.width - inset
     val thumbX = start + (end - start) * fraction
@@ -1192,9 +1775,9 @@ internal fun playerContainerColor(): Color =
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun playerIconButtonColors(): IconButtonColors = IconButtonDefaults.filledTonalIconButtonColors(
-    containerColor = playerContainerColor(),
-    contentColor = MaterialTheme.colorScheme.onSurface,
+private fun playerIconButtonColors(active: Boolean = false): IconButtonColors = IconButtonDefaults.filledTonalIconButtonColors(
+    containerColor = if (active) MaterialTheme.colorScheme.primary else playerContainerColor(),
+    contentColor = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
     disabledContainerColor = playerContainerColor().copy(alpha = CONTAINER_ALPHA / 2),
     disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = DISABLED_CONTENT_ALPHA),
 )
@@ -1213,6 +1796,8 @@ internal fun PlayerIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    /** 开关类按钮的开启态：换成填充色，屏幕上能一眼看出 VR 正在生效。 */
+    active: Boolean = false,
     containerSize: DpSize? = null,
     iconSize: Dp = 24.dp,
     shapes: IconButtonShapes = IconButtonDefaults.shapes(),
@@ -1231,7 +1816,7 @@ internal fun PlayerIconButton(
         FilledTonalIconButton(
             onClick = onClick,
             shapes = shapes,
-            colors = playerIconButtonColors(),
+            colors = playerIconButtonColors(active),
             enabled = enabled,
             modifier = (if (containerSize != null) Modifier.size(containerSize) else Modifier).handCursor(enabled),
         ) {
@@ -1240,6 +1825,48 @@ internal fun PlayerIconButton(
                 contentDescription = label,
                 modifier = Modifier.size(iconSize),
             )
+        }
+    }
+}
+
+/**
+ * 玻璃底图标按钮：与中央播放键同一套半透明深色底与细白边。
+ *
+ * 浮在 VR 画面上时只占一个小圆，尽量少挡画面；提示与读屏标签仍由按钮自己给出。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun PlayerGlassIconButton(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    containerSize: Dp = 48.dp,
+    iconSize: Dp = 22.dp,
+) {
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+        tooltip = { PlainTooltip { Text(label) } },
+        state = rememberTooltipState(),
+        modifier = modifier,
+    ) {
+        Surface(
+            onClick = onClick,
+            shape = CircleShape,
+            color = GLASS_SCRIM,
+            contentColor = Color.White,
+            border = GLASS_BORDER,
+            modifier = Modifier
+                .size(containerSize)
+                .handCursor(),
+        ) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    modifier = Modifier.size(iconSize),
+                )
+            }
         }
     }
 }
@@ -1262,21 +1889,38 @@ private val BottomScrim = listOf(
     Color.Black.copy(alpha = 0.8f),
 )
 
+/** 拖动进度时显示在进度条上方的帧预览。画面比例取实际视频，加载中先留空由调用方沿用上一帧。 */
+@Immutable
+data class SeekPreviewFrame(
+    val image: ImageBitmap,
+    val aspectRatio: Float = 16f / 9f,
+)
+
 // 进度条的布局高度与轨道几何。布局高度决定它在底栏里占多少地方，ClipChrome 按它把细线挪到底边，
 // 不随触控区改；触控区另取 48dp 的最小触控尺寸，细轨道要能点中
 private val SeekBarHeight = 32.dp
 private val SeekTouchHeight = 48.dp
+internal val EmbeddedSeekBarHeight = 14.dp
+private val CompactPlayerIconButtonSize = DpSize(32.dp, 32.dp)
 private val SeekFocusRingWidth = 3.dp
 private val SeekFocusRingGap = 2.dp
 private val SeekTrackThickness = 4.dp
 private val SeekTrackEngagedThickness = 8.dp
+private val EdgeIdleTrackThickness = 2.dp
 private val SeekThumbRadius = 6.dp
 private val SeekThumbDraggingRadius = 9.dp
 private const val INACTIVE_TRACK_ALPHA = 0.28f
 private const val BUFFERED_TRACK_ALPHA = 0.55f
+private const val IDLE_ACTIVE_TRACK_ALPHA = 0.42f
+private const val IDLE_INACTIVE_TRACK_ALPHA = 0.14f
+private const val IDLE_BUFFERED_TRACK_ALPHA = 0.24f
 
 private const val CONTAINER_ALPHA = 0.72f
-private const val LOADING_INDICATOR_FRACTION = 0.75f
+private const val LOADING_INDICATOR_FRACTION = 0.58f
+
+// 中央按钮的玻璃底：深色半透明，加一道很淡的白边把边界勾出来，亮画面上也看得清
+private val GLASS_SCRIM = Color.Black.copy(alpha = 0.34f)
+private val GLASS_BORDER = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f))
 private const val DISABLED_CONTENT_ALPHA = 0.38f
 private const val SEEK_SETTLE_TOLERANCE_MILLIS = 1_500L
 private const val SEEK_SETTLE_TIMEOUT_MILLIS = 1_500L

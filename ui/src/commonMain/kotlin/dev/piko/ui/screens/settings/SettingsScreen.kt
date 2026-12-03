@@ -46,6 +46,7 @@ import androidx.compose.material.icons.outlined.Lan
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Minimize
+import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.PowerSettingsNew
@@ -153,6 +154,7 @@ fun SettingsScreen(
 ) {
     val services = LocalPikoServices.current
     val platform = LocalPikoPlatform.current
+    val appLock = platform.appLock
     val sessionManager = services.preferences
     val isSpoilerBlurEnabled by sessionManager.spoilerBlurFlow.collectAsStateWithLifecycle(initialValue = true)
     val isHeuristicFilterEnabled by sessionManager.heuristicFilterFlow.collectAsStateWithLifecycle(initialValue = true)
@@ -162,6 +164,7 @@ fun SettingsScreen(
     val isBundleSubtitlesEnabled by sessionManager.bundleSubtitlesFlow.collectAsStateWithLifecycle(initialValue = true)
     val isAutoCleanNamesEnabled by sessionManager.autoCleanNamesFlow.collectAsStateWithLifecycle(initialValue = false)
     val isHardwareDecodingEnabled by sessionManager.hardwareDecodingFlow.collectAsStateWithLifecycle(initialValue = true)
+    val isCompatibleHardwareDecodingEnabled by sessionManager.compatibleHardwareDecodingFlow.collectAsStateWithLifecycle(initialValue = false)
     val isClipAutoExtendEnabled by sessionManager.clipAutoExtendFlow.collectAsStateWithLifecycle(initialValue = true)
     val isSyncPlayHistoryEnabled by sessionManager.syncPlayHistoryFlow.collectAsStateWithLifecycle(initialValue = true)
     val isSettingsSyncEnabled by sessionManager.settingsSyncFlow.collectAsStateWithLifecycle(initialValue = true)
@@ -460,12 +463,48 @@ fun SettingsScreen(
                                 onClick = { showPlaybackQuality = true },
                                 trailingIcon = null,
                             )
+                            platform.multiWindowPlayer?.let { toggle ->
+                                val enabled by toggle.enabled.collectAsState()
+                                SettingsSwitchRow(
+                                    icon = Icons.Outlined.OpenInNew,
+                                    title = tr("多窗口播放", "Multi-window playback", "マルチウィンドウ再生", "다중 창 재생", "多視窗播放"),
+                                    supporting = tr(
+                                        "每个视频在独立窗口中播放，最多同时 3 个；可在空间里自由拖动与缩放。适合 Quest 等支持多窗口的设备",
+                                        "Play each video in its own window, up to 3 at a time, freely movable and resizable in space. Suited to multi-window devices such as Quest",
+                                        "各動画を独立したウィンドウで最大 3 つ同時に再生します。空間内で自由に移動・サイズ変更できます。Quest などマルチウィンドウ対応機器向けです",
+                                        "각 동영상을 독립 창에서 최대 3개까지 동시에 재생합니다. 공간에서 자유롭게 이동하고 크기를 조절할 수 있습니다. Quest 등 다중 창 지원 기기에 적합합니다",
+                                        "每個影片在獨立視窗中播放，最多同時 3 個；可在空間裡自由拖動與縮放。適合 Quest 等支援多視窗的裝置",
+                                    ),
+                                    checked = enabled,
+                                    onCheckedChange = toggle::set,
+                                )
+                            }
                             SettingsSwitchRow(
                                 icon = Icons.Outlined.Memory,
                                 title = tr("硬件解码", "Hardware decoding", "ハードウェアデコード", "하드웨어 디코딩", "硬體解碼"),
-                                supporting = tr("画面异常或卡顿时可关闭，改用软件解码", "Disable to use software decoding if video artifacts or freezes occur", "映像の乱れや停止が発生する場合は無効にしてソフトウェアデコードを使用します", "화면 깨짐이나 멈춤이 발생하면 끄고 소프트웨어 디코딩을 사용하세요", "畫面異常或停頓時可關閉，改用軟體解碼"),
+                                supporting = tr(
+                                    "新打开视频的默认解码方式；关闭后默认用软件解码。播放页可对单个视频临时调整",
+                                    "Default decoding for newly opened videos; disabling it defaults to software decoding. You can still switch per video on the player page",
+                                    "新しく開く動画の既定のデコード方式です。無効にすると既定でソフトウェアデコードになります。再生画面では動画ごとに変更できます",
+                                    "새로 여는 동영상의 기본 디코딩 방식입니다. 끄면 기본으로 소프트웨어 디코딩을 사용합니다. 재생 화면에서 동영상별로 변경할 수 있습니다",
+                                    "新開啟影片的預設解碼方式；關閉後預設使用軟體解碼。播放頁可對單一影片臨時調整",
+                                ),
                                 checked = isHardwareDecodingEnabled,
                                 onCheckedChange = { scope.launch { sessionManager.setHardwareDecoding(it) } },
+                            )
+                            SettingsSwitchRow(
+                                icon = Icons.Outlined.Tune,
+                                title = tr("兼容硬解", "Compatible hardware decoding", "互換ハードウェアデコード", "호환 하드웨어 디코딩", "相容硬體解碼"),
+                                supporting = tr(
+                                    "新打开视频默认走兼容硬解：仍用硬件解码，但把帧拷回内存由播放器排帧。播放页可对单个视频临时切换",
+                                    "New videos default to compatible hardware decoding: still hardware-decoded, but frames are copied back for the player to pace. You can switch per video on the player page",
+                                    "新しく開く動画は互換ハードウェアデコードを既定にします。ハードウェアデコードのままフレームをメモリにコピーして再生側で同期します。再生画面では動画ごとに変更できます",
+                                    "새로 여는 동영상은 호환 하드웨어 디코딩을 기본으로 사용합니다. 하드웨어 디코딩은 유지하되 프레임을 메모리로 복사해 플레이어가 배열합니다. 재생 화면에서 동영상별로 변경할 수 있습니다",
+                                    "新開啟影片預設使用相容硬體解碼：仍用硬體解碼，但把影格複製回記憶體由播放器排程。播放頁可對單一影片臨時切換",
+                                ),
+                                checked = isCompatibleHardwareDecodingEnabled,
+                                enabled = isHardwareDecodingEnabled,
+                                onCheckedChange = { scope.launch { sessionManager.setCompatibleHardwareDecoding(it) } },
                             )
                             SettingsSwitchRow(
                                 icon = Icons.Outlined.Speed,
@@ -651,6 +690,7 @@ fun SettingsScreen(
                                 )
                             }
                         }
+                        if (appLock != null) AppLockSettings(appLock)
                     }
 
                     if (showAbout) {

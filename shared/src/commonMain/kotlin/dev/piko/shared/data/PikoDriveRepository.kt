@@ -88,6 +88,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -100,6 +101,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -108,6 +110,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import dev.piko.shared.log.PikoLog
 import dev.piko.shared.log.logFailure
+import dev.piko.shared.lan.LanShareRepository
+import dev.piko.shared.jellyfin.JellyfinRepository
+
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.emitAll
@@ -117,6 +122,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
+
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -125,6 +131,9 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
+
+/** 本地挂载的媒体元数据（封面、时长、宽高）更新；不是目录内容变化。 */
+data class LocalMediaUpdate(val folderId: String, val file: FileStat)
 
 enum class PikoFileSortOrder { NAME_ASC, NAME_DESC, TIME_DESC, TIME_ASC, SIZE_DESC, SIZE_ASC, DURATION_DESC, DURATION_ASC }
 
@@ -139,12 +148,16 @@ data class FolderUsage(val fileCount: Int, val bytes: Long, val progress: Progre
 }
 
 private const val FOLDER_USAGE_CONCURRENCY = 4
+private const val LOCAL_MEDIA_UPDATE_BATCH_MS = 120L
 
 open class PikoDriveRepository(
     private val clientManager: PikoClientProvider,
     private val preferences: PikoUserPreferences? = null,
     private val cacheStore: PikoCacheStore? = null,
     private val treeDatabaseFactory: PikoTreeDatabaseFactory? = null,
+    internal val lanShares: LanShareRepository? = null,
+    val jellyfin: JellyfinRepository? = null,
+    val plex: dev.piko.shared.plex.PlexRepository? = null,
 ) {
     private val client get() = clientManager.currentClient.value ?: error("Not logged in")
 
@@ -471,16 +484,24 @@ open class PikoDriveRepository(
     /** 固定到快速访问的文件夹，按固定的先后排，见 [PinnedFolders]。名字经文件夹索引换成眼下的。 */
     val pinnedFoldersFlow: Flow<List<PikoPathBreadcrumb>>
         get() = combine(pinnedFolders.flow, folderIndex.flow, localMounts.flow, accountChanges) { pins, _, mounts, _ ->
-            pins.filterNot { LocalLocation.isLocal(it.id) }.map(folderIndex::withCurrentName) +
+            pins.filterNot { VirtualLocation.isVirtual(it.id) }.map(folderIndex::withCurrentName) +
                 mounts.filter { it.account == currentAccount && it.pinned }.map { PikoPathBreadcrumb(it.location.id, it.fallbackName) }
         }
 
     fun pinFolder(folder: PikoPathBreadcrumb) {
-        if (LocalLocation.isLocal(folder.id)) backgroundScope.launch { localMounts.pin(folder.id, true) } else pinnedFolders.pin(folder)
+        when {
+            LocalLocation.isLocal(folder.id) -> backgroundScope.launch { localMounts.pin(folder.id, true) }
+            DeviceLocation.isDevice(folder.id) -> Unit
+            else -> pinnedFolders.pin(folder)
+        }
     }
 
     fun unpinFolder(folderId: String) {
-        if (LocalLocation.isLocal(folderId)) backgroundScope.launch { localMounts.pin(folderId, false) } else pinnedFolders.unpin(folderId)
+        when {
+            LocalLocation.isLocal(folderId) -> backgroundScope.launch { localMounts.pin(folderId, false) }
+            DeviceLocation.isDevice(folderId) -> Unit
+            else -> pinnedFolders.unpin(folderId)
+        }
     }
 
     /** 做过的改动，能撤销的记在这里，见 [DriveChangeJournal]。 */
@@ -492,6 +513,56 @@ open class PikoDriveRepository(
 
     /** 网盘里的改动，见 [DriveChange]。网盘页与目录图据此刷新受影响的那几层。 */
     val folderChanges: SharedFlow<DriveChange> = _folderChanges.asSharedFlow()
+
+    // 本机媒体探测完成不是「目录内容变了」：逐个文件合并成小批，供页面原地换封面，
+    // 不再让每个缩略图都触发一次整目录重列。
+    private val localMediaQueue = Channel<LocalMediaUpdate>(Channel.UNLIMITED)
+    private val _localMediaUpdates = MutableSharedFlow<List<LocalMediaUpdate>>(
+        extraBufferCapacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val localMediaUpdates: SharedFlow<List<LocalMediaUpdate>> = _localMediaUpdates.asSharedFlow()
+
+    fun publishLocalMediaUpdate(folderId: String, file: FileStat) {
+        localMediaQueue.trySend(LocalMediaUpdate(folderId, file))
+    }
+
+    init {
+        backgroundScope.launch {
+            while (true) {
+                val first = localMediaQueue.receive()
+                val batch = LinkedHashMap<String, LocalMediaUpdate>()
+                batch[first.file.id] = first
+                delay(LOCAL_MEDIA_UPDATE_BATCH_MS)
+                while (true) {
+                    val next = localMediaQueue.tryReceive().getOrNull() ?: break
+                    batch[next.file.id] = next
+                }
+                _localMediaUpdates.emit(batch.values.toList())
+            }
+        }
+        lanShares?.let { shares ->
+            backgroundScope.launch {
+                shares.peers.collect {
+                    _folderChanges.tryEmit(DriveChange.ContentsChanged(setOf("", DeviceLocation.ROOT_ID)))
+                }
+            }
+        }
+        jellyfin?.let { jellyfin ->
+            backgroundScope.launch {
+                jellyfin.servers.collect {
+                    _folderChanges.tryEmit(DriveChange.ContentsChanged(setOf(DeviceLocation.ROOT_ID)))
+                }
+            }
+        }
+        plex?.let { plex ->
+            backgroundScope.launch {
+                plex.accounts.collect {
+                    _folderChanges.tryEmit(DriveChange.ContentsChanged(setOf(DeviceLocation.ROOT_ID)))
+                }
+            }
+        }
+    }
 
     /**
      * 仅将内存中的列表缓存标为过期并触发轻量哨兵探针对账，绝不抹除已持久化的完整 SQLite 本地文件树索引。
@@ -523,7 +594,7 @@ open class PikoDriveRepository(
     fun applyChange(change: DriveChange) = applyChange(change, notifyChange = true)
 
     private fun applyChange(change: DriveChange, notifyChange: Boolean) {
-        if (change is DriveChange.ContentsChanged && change.folders?.all(LocalLocation::isLocal) == true) {
+        if (change is DriveChange.ContentsChanged && change.folders?.all(VirtualLocation::isVirtual) == true) {
             if (notifyChange) _folderChanges.tryEmit(change)
             return
         }
@@ -609,16 +680,22 @@ open class PikoDriveRepository(
     suspend fun locateFolder(fileId: String): Result<List<PikoPathBreadcrumb>> = withContext(Dispatchers.Default) {
         runSuspendCatching {
             val asked = client
-            LocalLocation.of(fileId)?.let { local ->
-                val mount = localMounts.find(fileId) ?: error("本地文件夹已取消挂载")
-                val host = if (mount.parentFolderId.isEmpty()) listOf(ROOT_BREADCRUMB) else {
-                    locateFolder(mount.parentFolderId).getOrThrow() + PikoPathBreadcrumb(mount.parentFolderId,
-                        folderIndex.node(mount.parentFolderId)?.name ?: fetchDetail(mount.parentFolderId, asked).name)
-                }
-                val localParent = local.parent ?: return@runSuspendCatching host
-                return@runSuspendCatching host + localMounts.pathTo(localParent.id).orEmpty()
+            devicePathTo(fileId)?.let { return@runSuspendCatching it }
+            lanPathTo(fileId, containing = true)?.let { return@runSuspendCatching it }
+            JellyfinLocation.of(fileId)?.let { location ->
+                return@runSuspendCatching jellyfin?.pathTo(fileId, containing = !location.directory).orEmpty()
             }
-            require(!LocalLocation.isLocal(fileId)) { "本地位置无效" }
+            PlexLocation.of(fileId)?.let { location ->
+                return@runSuspendCatching plex?.pathTo(fileId, containing = !location.directory).orEmpty()
+            }
+            LocalLocation.of(fileId)?.let { local ->
+                localMounts.find(fileId) ?: error("本地文件夹已取消挂载")
+                val localParent = local.parent
+                    ?: return@runSuspendCatching devicePathTo(DeviceLocation.SELF_ID).orEmpty()
+                return@runSuspendCatching devicePathTo(DeviceLocation.SELF_ID).orEmpty() +
+                    localMounts.pathTo(localParent.id).orEmpty()
+            }
+            require(!VirtualLocation.isVirtual(fileId)) { "虚拟位置无效" }
             val vaultEntryId = VaultEntry.entryIdOf(fileId)
             if (vaultEntryId != null) {
                 val store = vault
@@ -695,12 +772,73 @@ open class PikoDriveRepository(
 
     /** 本地目录从挂载宿主的真实路径拼接，不写入云端文件夹索引。 */
     fun knownLocalPath(folderId: String): List<PikoPathBreadcrumb>? {
-        val local = LocalLocation.of(folderId) ?: return null
-        val mount = localMounts.findCached(folderId) ?: return null
-        val host = folderIndex.pathTo(mount.parentFolderId, provisional = true) ?: return null
-        return host + PikoPathBreadcrumb(mount.location.id, mount.fallbackName) + local.segments.mapIndexed { index, name ->
-            PikoPathBreadcrumb(LocalLocation(local.mountId, local.segments.take(index + 1)).id, name)
+        devicePathTo(folderId)?.let { return it }
+        lanPathTo(folderId, containing = false)?.let { return it }
+        jellyfin?.cachedPathTo(folderId, containing = false)?.let { return it }
+        plex?.cachedPathTo(folderId, containing = false)?.let { return it }
+        LocalLocation.of(folderId) ?: return null
+        localMounts.findCached(folderId) ?: return null
+        return devicePathTo(DeviceLocation.SELF_ID).orEmpty() + localMounts.cachedPathTo(folderId).orEmpty()
+    }
+
+    /** 设备命名空间里的路径：设备根、此设备，以及以后接入的局域网主机。 */
+    private fun devicePathTo(folderId: String): List<PikoPathBreadcrumb>? = when (folderId) {
+        DeviceLocation.ROOT_ID -> listOf(ROOT_BREADCRUMB, DeviceLocation.rootCrumb())
+        DeviceLocation.SELF_ID -> listOf(ROOT_BREADCRUMB, DeviceLocation.rootCrumb(), DeviceLocation.selfCrumb())
+        else -> DeviceLocation.peerDeviceId(folderId)?.let { peerId ->
+            listOf(
+                ROOT_BREADCRUMB,
+                DeviceLocation.rootCrumb(),
+                DeviceLocation.peerCrumb(peerId, lanShares?.peerName(peerId) ?: peerId),
+            )
         }
+    }
+
+    private fun lanPathTo(fileId: String, containing: Boolean): List<PikoPathBreadcrumb>? {
+        val location = LanLocation.of(fileId) ?: return null
+        if (containing) {
+            val parent = location.parent ?: return listOf(
+                ROOT_BREADCRUMB,
+                DeviceLocation.rootCrumb(),
+                DeviceLocation.peerCrumb(location.peerId, lanShares?.peerName(location.peerId) ?: location.peerId),
+            )
+            return lanShares?.cachedPathTo(parent)
+        }
+        return lanShares?.cachedPathTo(location)
+    }
+
+    private fun hasDeviceNodes(): Boolean =
+        localMounts.cachedRoots().isNotEmpty() || lanShares?.hasPeers() == true ||
+            jellyfin?.serverNodes().orEmpty().isNotEmpty() || plex?.serverNodes().orEmpty().isNotEmpty()
+
+    private suspend fun virtualBrowsable(parentId: String, sortOrder: PikoFileSortOrder): List<FileStat>? = when {
+        parentId == DeviceLocation.ROOT_ID ->
+            listOf(DeviceLocation.selfStat()) + lanShares?.deviceNodes().orEmpty() +
+                jellyfin?.serverNodes().orEmpty() + plex?.serverNodes().orEmpty()
+        parentId == DeviceLocation.SELF_ID -> sortFiles(localMounts.roots(), sortOrder, parentId)
+        LocalLocation.isLocal(parentId) -> sortFiles(localMounts.list(parentId), sortOrder, parentId)
+        DeviceLocation.peerDeviceId(parentId) != null -> {
+            val peerId = DeviceLocation.peerDeviceId(parentId)!!
+            sortFiles(lanShares?.shareNodes(peerId).orEmpty(), sortOrder, parentId)
+        }
+        LanLocation.of(parentId) != null -> {
+            val location = LanLocation.of(parentId)!!
+            sortFiles(lanShares?.list(location).orEmpty(), sortOrder, parentId)
+        }
+        JellyfinLocation.of(parentId) != null -> {
+            val location = JellyfinLocation.of(parentId)!!
+            sortFiles(jellyfin?.list(location.serverId, location.itemId).orEmpty(), sortOrder, parentId)
+        }
+        PlexLocation.of(parentId) != null -> {
+            val location = PlexLocation.of(parentId)!!
+            sortFiles(plex?.list(location.mountId, location.node).orEmpty(), sortOrder, parentId)
+        }
+        else -> null
+    }
+
+    /** 信息流/瀑布流从局域网共享起步时，先让 host 建好整棵索引，后续逐层列目录不再逐目录发请求。 */
+    suspend fun prefetchLanIndex(folderId: String) {
+        lanShares?.prefetchIndexFor(folderId)
     }
 
     /** 信息流存盘的目录名与上级，只补索引的空缺，不用来改正路径栈，见 FolderIndex.seed。 */
@@ -773,7 +911,7 @@ open class PikoDriveRepository(
      */
     suspend fun subfolders(folderId: String, fresh: Boolean = false): Result<List<PikoPathBreadcrumb>> = withContext(Dispatchers.Default) {
         runSuspendCatching {
-            if (!isDriveFolderId(folderId) && !LocalLocation.isLocal(folderId)) return@runSuspendCatching emptyList()
+            if (!isDriveFolderId(folderId) && !VirtualLocation.isVirtual(folderId)) return@runSuspendCatching emptyList()
             val files = listBrowsable(folderId, PikoFileSortOrder.NAME_ASC).getOrThrow()
             files.asSequence()
                 .filter { it.isFolder && !it.trashed && !isPikoInternalFolder(it, folderId) }
@@ -954,7 +1092,7 @@ open class PikoDriveRepository(
      * 先来的调用方被取消（网盘页换了目录），等着同一个结果的其余调用方不受连累。
      */
     private suspend fun fetchListing(parentId: String, asked: PikPakClient = client): List<FileStat> {
-        require(!LocalLocation.isLocal(parentId)) { "本地目录不支持云端操作" }
+        require(!VirtualLocation.isVirtual(parentId)) { "虚拟目录不支持云端操作" }
         val driveTreeIndex = synchronized(treeStateLock) {
             if (clientManager.currentClient.value !== asked) throw CancellationException("Account changed")
             this.driveTreeIndex
@@ -1098,8 +1236,11 @@ open class PikoDriveRepository(
      * 只少了归档的那几行，不让整个目录打不开。
      */
     suspend fun listBrowsable(parentId: String, sortOrder: PikoFileSortOrder): Result<List<FileStat>> {
-        if (LocalLocation.isLocal(parentId)) return runSuspendCatching { sortFiles(localMounts.list(parentId), sortOrder, parentId) }
-        localMounts.all() // Ensure device preferences have been loaded before merging roots.
+        if (VirtualLocation.isVirtual(parentId)) {
+            return runSuspendCatching { virtualBrowsable(parentId, sortOrder) ?: emptyList() }
+        }
+        localMounts.all() // 先载入挂载表，根目录据此决定是否显示「设备」入口
+        lanShares?.ensureLoaded()
         val asked = clientManager.currentClient.value ?: return Result.failure(IllegalStateException(tr("未登录", "Not signed in", "ログインしていません", "로그인하지 않았습니다", "尚未登入")))
         return listBrowsable(parentId, sortOrder, asked, vault)
     }
@@ -1118,7 +1259,15 @@ open class PikoDriveRepository(
         requireActiveClient: Boolean = false,
     ): suspend (String) -> Result<List<FileStat>> = reader@{ folderId ->
         if (clientManager.currentClient.value !== asked && requireActiveClient) throw CancellationException("Account changed")
-        if (LocalLocation.isLocal(folderId)) return@reader runSuspendCatching { localMounts.list(folderId) }
+        if (folderId.isEmpty()) {
+            localMounts.all()
+            lanShares?.ensureLoaded()
+        }
+        if (VirtualLocation.isVirtual(folderId)) {
+            return@reader runSuspendCatching {
+                virtualBrowsable(folderId, PikoFileSortOrder.TIME_DESC) ?: emptyList()
+            }
+        }
         if (clientManager.currentClient.value === asked) {
             val state = driveTreeIndex.flow.value
             if (state.complete && folderId !in state.dirtyFolders && (folderId.isEmpty() || folderId in state.entries)) {
@@ -1193,7 +1342,14 @@ open class PikoDriveRepository(
     ): Result<List<FileStat>> = withContext(Dispatchers.Default) {
         runSuspendCatching {
             if (clientManager.currentClient.value !== asked) throw CancellationException("Account changed")
-            val listing = fetchListing(parentId, asked)
+            if (parentId.isEmpty()) {
+                localMounts.all()
+                lanShares?.ensureLoaded()
+            }
+            if (VirtualLocation.isVirtual(parentId)) {
+                return@runSuspendCatching virtualBrowsable(parentId, sortOrder) ?: emptyList()
+            }
+            val listing = withAuthenticationRecovery(asked) { fetchListing(parentId, asked) }
             if (clientManager.currentClient.value !== asked) throw CancellationException("Account changed")
             val entries = readAndRecordVaultEntries(parentId, listing, store, asked, logFailure = true)
             if (clientManager.currentClient.value !== asked) throw CancellationException("Account changed")
@@ -1201,8 +1357,32 @@ open class PikoDriveRepository(
         }
     }
 
+    /**
+     * 云端读取被会话问题拒绝时，交给 [PikoClientProvider] 用保存的密码恢复一次并重试。
+     * 只重试只读列表；写操作的结果不能仅凭异常类型判断是否已经落盘。
+     */
+    internal suspend fun <T> withAuthenticationRecovery(asked: PikPakClient, block: suspend () -> T): T {
+        val rejectedSession = asked.currentSession
+        try {
+            return block()
+        } catch (error: PikPakException) {
+            if (!error.isAuthenticationFailure()) throw error
+            if (clientManager.currentClient.value !== asked) throw CancellationException("Account changed")
+            if (!clientManager.recoverAuthentication(asked, rejectedSession)) throw error
+            if (clientManager.currentClient.value !== asked) throw CancellationException("Account changed")
+            return block()
+        }
+    }
+
     /** [cachedFiles] 的 [listBrowsable] 版本。优先读会话目录缓存，未命中时从已就绪的本地文件树直出。 */
     fun cachedBrowsable(folderId: String, sortOrder: PikoFileSortOrder): List<FileStat>? {
+        when (folderId) {
+            DeviceLocation.ROOT_ID -> return listOf(DeviceLocation.selfStat())
+            DeviceLocation.SELF_ID -> return sortFiles(localMounts.cachedRoots(), sortOrder, folderId)
+        }
+        if (LocalLocation.isLocal(folderId)) {
+            return localMounts.cachedListing(folderId)?.let { sortFiles(it, sortOrder, folderId) }
+        }
         cachedListing(folderId)?.let { listing ->
             return withVaulted(folderId, listing, vault.cached(folderId, listing).orEmpty(), sortOrder)
         }
@@ -1223,7 +1403,8 @@ open class PikoDriveRepository(
         entries: List<VaultEntry>,
         sortOrder: PikoFileSortOrder,
     ): List<FileStat> {
-        val visible = withVaultCovers(listing.filterNot { isPikoInternalFolder(it, folderId) || VaultStore.isRecoveryFile(it) }) + localMounts.cachedRoots(folderId)
+        val visible = withVaultCovers(listing.filterNot { isPikoInternalFolder(it, folderId) || VaultStore.isRecoveryFile(it) }) +
+            if (folderId.isEmpty() && hasDeviceNodes()) listOf(DeviceLocation.rootStat()) else emptyList()
         if (entries.isEmpty() && visible.none(VaultStore::looksLikeManifest)) return sortFiles(visible, sortOrder, folderId)
         val real = visible.filterNot(VaultStore::looksLikeManifest)
         val restoredMetadata = entries.filterNot { it.isArchived }
@@ -1784,7 +1965,13 @@ open class PikoDriveRepository(
         sortOrder: PikoFileSortOrder = PikoFileSortOrder.TIME_DESC,
     ): Result<Pair<List<FileStat>, String>> = withContext(Dispatchers.Default) {
         runSuspendCatching {
-            if (LocalLocation.isLocal(parentId)) return@runSuspendCatching sortFiles(localMounts.list(parentId), sortOrder, parentId) to ""
+            if (parentId.isEmpty()) {
+                localMounts.all()
+                lanShares?.ensureLoaded()
+            }
+            if (VirtualLocation.isVirtual(parentId)) {
+                return@runSuspendCatching (virtualBrowsable(parentId, sortOrder) ?: emptyList()) to ""
+            }
             val page = client.listFilesPaged(parentId = parentId, pageToken = pageToken, pageSize = 100)
             sortFiles(page.files, sortOrder, parentId) to page.nextPageToken
         }
@@ -1800,7 +1987,16 @@ open class PikoDriveRepository(
         parentId: String = "",
         sortOrder: PikoFileSortOrder = PikoFileSortOrder.TIME_DESC,
     ): Result<List<FileStat>> = withContext(Dispatchers.Default) {
-        runSuspendCatching { sortFiles(if (LocalLocation.isLocal(parentId)) localMounts.list(parentId) else fetchListing(parentId), sortOrder, parentId) }
+        runSuspendCatching {
+            if (parentId.isEmpty()) {
+                localMounts.all()
+                lanShares?.ensureLoaded()
+            }
+            if (VirtualLocation.isVirtual(parentId)) {
+                return@runSuspendCatching virtualBrowsable(parentId, sortOrder) ?: emptyList()
+            }
+            sortFiles(fetchListing(parentId), sortOrder, parentId)
+        }
     }
 
     /**
@@ -1856,7 +2052,7 @@ open class PikoDriveRepository(
 
     /** 查详情，是文件夹就记进索引（仅当请求归属的 client 仍为当前活跃 client 时）。 */
     private suspend fun fetchDetail(fileId: String, asked: PikPakClient = client): FileDetail {
-        require(!LocalLocation.isLocal(fileId)) { "本地文件不支持云端操作" }
+        require(!VirtualLocation.isVirtual(fileId)) { "虚拟位置不支持云端操作" }
         val observer = metadataSink.capture(asked)
         return asked.getFile(fileId).also { detail ->
             observer?.observe(fileId, detail)
@@ -1872,13 +2068,15 @@ open class PikoDriveRepository(
      * 只能另查详情：彻底删除的查不到，回收站里的回 file_in_recycle_bin，也可能查到但带着 trashed。
      * 只认服务端明确的拒绝，网络失败说不准，按还在处理，免得断一下网就把人退出目录。
      */
-    suspend fun isFolderGone(folderId: String): Boolean =
-        getFileDetail(folderId).fold(onSuccess = { it.trashed }, onFailure = { it is PikPakException }).also { gone ->
+    suspend fun isFolderGone(folderId: String): Boolean {
+        if (VirtualLocation.isVirtual(folderId)) return false
+        return getFileDetail(folderId).fold(onSuccess = { it.trashed }, onFailure = { it is PikPakException }).also { gone ->
             if (gone) {
                 driveTreeIndex.applyChange(DriveChange.Trashed(listOf(folderId), null))
                 if (driveTreeIndex.isComplete) requestTreeRebuild()
             }
         }
+    }
 
     suspend fun getQuota(): Result<QuotaResponse> = withContext(Dispatchers.Default) {
         runSuspendCatching {
@@ -1956,7 +2154,11 @@ open class PikoDriveRepository(
      * getFileDetail 才带。链接是签过名的，过期后 CDN 直接 403，所以不缓存，每次打开现取。
      */
     suspend fun originalImageUrl(fileId: String): String? =
-        if (LeasedFile.isLeased(fileId)) {
+        if (JellyfinLocation.isJellyfin(fileId)) {
+            jellyfin?.originalImageUrl(fileId)
+        } else if (PlexLocation.isPlex(fileId)) {
+            plex?.originalImageUrl(fileId)
+        } else if (LeasedFile.isLeased(fileId)) {
             LeasedFile.resolvedFileOf(fileId)?.gcid?.takeIf { it.isNotBlank() }?.let { imageThumbnailUrlOf(it, large = true) }
         } else getFileDetail(fileId).getOrNull()?.downloadUrl
 
@@ -2049,7 +2251,7 @@ open class PikoDriveRepository(
 
     /** [fileId] 的取样 CID，读 60 KB。归档时记下，日后只读体检用，见 [VaultEntry.cid]。 */
     private fun requireCloudIds(ids: List<String>) {
-        require(ids.none(LocalLocation::isLocal)) { "本地文件夹为只读" }
+        require(ids.none(VirtualLocation::isVirtual)) { "虚拟位置为只读" }
     }
 
     suspend fun sampleCid(fileId: String): Result<String> = withContext(Dispatchers.Default) {
@@ -3281,14 +3483,43 @@ open class PikoDriveRepository(
 
     /** 全盘的星标文件与文件夹（含服务端真实星标与 Piko 自管的归档条目星标）。 */
     suspend fun starredFiles(): Result<List<FileStat>> = withContext(Dispatchers.Default) {
-        runSuspendCatching {
-            val remote = sourceLedger.enrich(client.listStarred())
+        val remote = runSuspendCatching {
+            val cloud = sourceLedger.enrich(client.listStarred())
             val vaulted = sourceLedger.enrich(vaultStars.starredFileStats())
-            if (vaulted.isEmpty()) remote else {
-                val combined = (remote + vaulted).distinctBy { it.id }
-                sortFiles(combined, PikoFileSortOrder.TIME_DESC, "")
-            }
+            if (vaulted.isEmpty()) cloud else (cloud + vaulted).distinctBy { it.id }
         }
+        val jellyfin = runSuspendCatching { jellyfin?.favorites().orEmpty() }
+        val favorites = jellyfin.getOrDefault(emptyList())
+        remote.map { files ->
+            if (favorites.isEmpty()) sortFiles(files, PikoFileSortOrder.TIME_DESC, "")
+            else sortFiles((files + favorites).distinctBy { it.id }, PikoFileSortOrder.TIME_DESC, "")
+        }.recoverCatching { error ->
+            if (favorites.isEmpty()) throw error
+            sortFiles(favorites, PikoFileSortOrder.TIME_DESC, "")
+        }
+    }
+
+    /** Jellyfin 的播放记录，与 PikPak 的分开取，单个服务器失败不影响其余。 */
+    suspend fun jellyfinPlayHistory(): Result<List<FileStat>> = withContext(Dispatchers.Default) {
+        val repo = jellyfin ?: return@withContext Result.success(emptyList())
+        runSuspendCatching { repo.playbackHistory() }
+    }
+
+    /** Plex 的播放记录，与 PikPak、Jellyfin 分开取。 */
+    suspend fun plexPlayHistory(): Result<List<FileStat>> = withContext(Dispatchers.Default) {
+        val repo = plex ?: return@withContext Result.success(emptyList())
+        runSuspendCatching { repo.playbackHistory() }
+    }
+
+    /** Jellyfin 条目没有服务端写入通道之外的星标状态，直接改服务器并原地刷新。 */
+    suspend fun setJellyfinStarred(stats: Collection<FileStat>, starred: Boolean): Result<Unit> = withContext(Dispatchers.Default) {
+        val repo = jellyfin ?: return@withContext Result.failure(IllegalStateException("Jellyfin 不可用"))
+        val ids = stats.map { it.id }
+        runSuspendCatching { repo.setFavorite(ids, starred) }
+            .onSuccess {
+                val parents = stats.mapNotNull { it.parentId.takeIf(String::isNotEmpty) }.toSet()
+                applyChange(DriveChange.Starred(ids, starred, parents.ifEmpty { null }))
+            }
     }
 
     private fun resolveVaultedStat(virtualId: String, knownStats: Map<String, FileStat> = emptyMap()): FileStat? {
@@ -3338,15 +3569,33 @@ open class PikoDriveRepository(
         starred: Boolean,
         knownStats: Map<String, FileStat> = emptyMap(),
     ): Result<Unit> = withContext(Dispatchers.Default) {
-        val (vaultedIds, realIds) = ids.distinct().filterNot(LocalLocation::isLocal).partition(VaultEntry::isVaulted)
+        val jellyfinIds = ids.distinct().filter(JellyfinLocation::isJellyfin)
+        var jellyfinFailure: Throwable? = null
+        if (jellyfinIds.isNotEmpty()) {
+            val repo = jellyfin
+            if (repo == null) {
+                jellyfinFailure = IllegalStateException("Jellyfin 不可用")
+            } else {
+                runSuspendCatching { repo.setFavorite(jellyfinIds, starred) }
+                    .onSuccess {
+                        val parents = jellyfinIds.mapNotNull { repo.cachedParentOf(it) }.toSet()
+                        applyChange(DriveChange.Starred(jellyfinIds, starred, parents.ifEmpty { null }))
+                    }
+                    .onFailure { jellyfinFailure = it }
+            }
+        }
+        val (vaultedIds, realIds) = ids.distinct().filterNot(VirtualLocation::isVirtual).partition(VaultEntry::isVaulted)
         if (vaultedIds.isNotEmpty()) {
             val stats = vaultedIds.mapNotNull { resolveVaultedStat(it, knownStats) }
             setVaultStarred(stats, starred)
         }
-        if (realIds.isEmpty()) return@withContext Result.success(Unit)
+        if (realIds.isEmpty()) {
+            return@withContext jellyfinFailure?.let { Result.failure(it) } ?: Result.success(Unit)
+        }
         val parents = knownParentsOf(realIds)
-        runSuspendCatching { if (starred) client.starFiles(realIds) else client.unstarFiles(realIds) }
+        val result = runSuspendCatching { if (starred) client.starFiles(realIds) else client.unstarFiles(realIds) }
             .onSuccess { applyChange(DriveChange.Starred(realIds, starred, parents)) }
+        if (result.isFailure) result else jellyfinFailure?.let { Result.failure(it) } ?: Result.success(Unit)
     }
 
     /** 播放历史的一页，按最近播放倒序，与官方客户端共用同一份。 */

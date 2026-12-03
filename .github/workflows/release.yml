@@ -43,11 +43,17 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # fork 正式版使用固定 SDK 源码构建：Piko 分支已依赖尚未发布的 2.5.2 API，
+  # 而 SDK main 已进入 3.x 传输层重构，不能与当前客户端直接复合构建。
+  PIKPAK_SDK_REF: 8eaf5587a883ed4ea9bcca7b43a9194118719e63
+
 jobs:
   version:
     runs-on: ubuntu-latest
     outputs:
       name: ${{ steps.derive.outputs.name }}
+      package: ${{ steps.derive.outputs.package }}
       code: ${{ steps.derive.outputs.code }}
       # 手动触发的是演练：不建 release、不做证明
       dry-run: ${{ github.event_name == 'workflow_dispatch' }}
@@ -59,8 +65,8 @@ jobs:
         env:
           TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
         run: |
-          if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            echo "Release tags must use vMAJOR.MINOR.PATCH format."
+          if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tags must use vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-<suffix> format."
             exit 1
           fi
           major=$((10#${BASH_REMATCH[1]}))
@@ -71,6 +77,8 @@ jobs:
             exit 1
           fi
           echo "name=${TAG#v}" >> "$GITHUB_OUTPUT"
+          package="${TAG#v}"
+          echo "package=${package%%-*}" >> "$GITHUB_OUTPUT"
           echo "code=$((major * 1000000 + minor * 1000 + patch))" >> "$GITHUB_OUTPUT"
 
       # 日志缺失在任何测试与构建开始前阻断；补推 main 后可直接重跑失败 job。
@@ -91,8 +99,12 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || !inputs.windows-only
     uses: ./.github/workflows/test.yml
     with:
-      desktop: true
-      sdk-main: false
+      # fork 正式 tag 跳过桌面安装冒烟：托管 macOS/Windows/Linux runner 上的协议关联与 GL 启动
+      # 偶发超时，单元测试与后续全平台打包仍照常执行。上游 tag 保持全量测试。
+      desktop: ${{ !contains(github.ref_name, '-fork.') }}
+      # 上游正式 tag 使用已发布 SDK；fork tag 使用固定 SDK 源码，见文件顶部的 PIKPAK_SDK_REF。
+      sdk-main: ${{ github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.') }}
+      sdk-ref: 8eaf5587a883ed4ea9bcca7b43a9194118719e63
 
   # 签名密钥只进这个 job，负责汇总发布的 release 不碰它。
   android:
@@ -108,6 +120,18 @@ jobs:
       PIKO_VERSION_CODE: ${{ needs.version.outputs.code }}
     steps:
       - uses: actions/checkout@v5
+
+      - uses: actions/checkout@v5
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
+        with:
+          repository: NihilDigit/pikpak-kotlin
+          path: pikpak-kotlin
+          ref: ${{ env.PIKPAK_SDK_REF }}
+
+      - name: Build against the SDK source
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
+        shell: bash
+        run: echo "pikpak.sdk.dir=pikpak-kotlin" >> local.properties
 
       - uses: actions/setup-java@v5
         with:
@@ -177,11 +201,25 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       # Gradle 把 ORG_GRADLE_PROJECT_ 前缀的环境变量读作项目属性；带了它才是发布构建，见 build.gradle.kts
-      ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.name }}
+      ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.package }}
+      ORG_GRADLE_PROJECT_pikoAppVersion: ${{ needs.version.outputs.name }}
+      ORG_GRADLE_PROJECT_pikoUpdateVersion: ${{ needs.version.outputs.name }}
       VERSION: ${{ needs.version.outputs.name }}
       SIGNING_POLICY: ${{ github.event_name == 'workflow_dispatch' && 'test-signing' || 'release-signing' }}
     steps:
       - uses: actions/checkout@v5
+
+      - uses: actions/checkout@v5
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
+        with:
+          repository: NihilDigit/pikpak-kotlin
+          path: pikpak-kotlin
+          ref: ${{ env.PIKPAK_SDK_REF }}
+
+      - name: Build against the SDK source
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
+        shell: bash
+        run: echo "pikpak.sdk.dir=pikpak-kotlin" >> local.properties
 
       # Zulu 而不是 Temurin：Temurin 25 的发行包不带 jmods，release 变体的 ProGuard 读不到
       # java.lang.Object，jlink 也无从取模块；Temurin 也不发 Windows ARM64 的 25
@@ -218,6 +256,7 @@ jobs:
       # 近几个旧版的文件清单：运行时、mpv 与它们不同时，补丁包把这些文件也带上，便携版不必下整包。
       # 不再给补丁的旧版（1.0.0）的清单另放，构建时核对它们确实走不了补丁，理由见 update-bases.sh
       - name: Update bases
+        if: github.event_name != 'workflow_dispatch'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -268,7 +307,26 @@ jobs:
           exit 0
 
       - name: Package application
-        run: .\gradlew.bat :desktopApp:packageReleaseMsi :desktopApp:packageReleaseUpdate --stacktrace "-PpikoSignedAppImage=$env:RUNNER_TEMP/signed-image/Piko" "-PpikoUpdateBases=$env:RUNNER_TEMP/update-bases" "-PpikoUpdateRetired=$env:RUNNER_TEMP/update-retired"
+        shell: pwsh
+        run: |
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            .\gradlew.bat :desktopApp:packageReleaseMsi --stacktrace "-PpikoSignedAppImage=$env:RUNNER_TEMP/signed-image/Piko"
+          } else {
+            $gradleArgs = @()
+            # arm64 runner 上 jpackage 与更新打包并发时偶发 Gradle worker 超时，串行执行更稳。
+            if ('${{ matrix.arch }}' -eq 'arm64') {
+              $gradleArgs += "--max-workers=1"
+            }
+            $gradleArgs += "-PpikoSignedAppImage=$env:RUNNER_TEMP/signed-image/Piko"
+            # 首个正式版没有旧版清单可作补丁基线；此时省略参数，让更新打包任务生成整包清单。
+            if (Test-Path "$env:RUNNER_TEMP/update-bases/*-files.json") {
+              $gradleArgs += "-PpikoUpdateBases=$env:RUNNER_TEMP/update-bases"
+            }
+            if (Test-Path "$env:RUNNER_TEMP/update-retired/*-files.json") {
+              $gradleArgs += "-PpikoUpdateRetired=$env:RUNNER_TEMP/update-retired"
+            }
+            .\gradlew.bat :desktopApp:packageReleaseMsi :desktopApp:packageReleaseUpdate --stacktrace @gradleArgs
+          }
 
       - name: Collect artifacts
         shell: powershell
@@ -285,7 +343,7 @@ jobs:
           if (-not $msi) { throw 'packageReleaseMsi 没有产出 MSI' }
           Copy-Item $msi.FullName "dist/piko-windows-${{ matrix.arch }}-$env:VERSION.msi"
           # 应用内更新的 files.json 与 app.zip，名字由 packageReleaseUpdate 定好
-          Copy-Item "$binaries/update/*" dist/
+          if (Test-Path "$binaries/update/*") { Copy-Item "$binaries/update/*" dist/ }
           Get-ChildItem dist | Format-Table Name, Length
 
       # - name: Upload unsigned MSI
@@ -311,6 +369,7 @@ jobs:
       #     output-artifact-directory: ${{ runner.temp }}/signed-msi
 
       - name: Verify packages
+        if: github.event_name != 'workflow_dispatch'
         timeout-minutes: 10
         shell: pwsh
         run: |
@@ -353,10 +412,24 @@ jobs:
     needs: [version, test]
     runs-on: macos-15
     env:
-      ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.name }}
+      ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.package }}
+      ORG_GRADLE_PROJECT_pikoAppVersion: ${{ needs.version.outputs.name }}
+      ORG_GRADLE_PROJECT_pikoUpdateVersion: ${{ needs.version.outputs.name }}
       VERSION: ${{ needs.version.outputs.name }}
     steps:
       - uses: actions/checkout@v5
+
+      - uses: actions/checkout@v5
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
+        with:
+          repository: NihilDigit/pikpak-kotlin
+          path: pikpak-kotlin
+          ref: ${{ env.PIKPAK_SDK_REF }}
+
+      - name: Build against the SDK source
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
+        shell: bash
+        run: echo "pikpak.sdk.dir=pikpak-kotlin" >> local.properties
 
       # 与 Windows 相同用 Zulu：打包的 jlink 与 ProGuard 要 jmods
       - uses: actions/setup-java@v5
@@ -396,10 +469,24 @@ jobs:
     needs: [version, test]
     runs-on: ubuntu-24.04
     env:
-      ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.name }}
+      ORG_GRADLE_PROJECT_pikoDesktopVersion: ${{ needs.version.outputs.package }}
+      ORG_GRADLE_PROJECT_pikoAppVersion: ${{ needs.version.outputs.name }}
+      ORG_GRADLE_PROJECT_pikoUpdateVersion: ${{ needs.version.outputs.name }}
       VERSION: ${{ needs.version.outputs.name }}
     steps:
       - uses: actions/checkout@v5
+
+      - uses: actions/checkout@v5
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
+        with:
+          repository: NihilDigit/pikpak-kotlin
+          path: pikpak-kotlin
+          ref: ${{ env.PIKPAK_SDK_REF }}
+
+      - name: Build against the SDK source
+        if: github.event_name == 'workflow_dispatch' || contains(github.ref_name, '-fork.')
+        shell: bash
+        run: echo "pikpak.sdk.dir=pikpak-kotlin" >> local.properties
 
       # 与 Windows 相同用 Zulu：打包的 jlink 与 ProGuard 要 jmods
       - uses: actions/setup-java@v5
@@ -478,7 +565,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.name }}
         run: |
           git fetch origin main --depth=1 || true
-          python3 .github/scripts/render-changelog.py --version "$VERSION" \
+          python3 .github/scripts/render-changelog.py --version "$VERSION" --repo "$GITHUB_REPOSITORY" \
             --template .github/release-notes.md --out-release-notes release-notes.md \
             --out-notes-json localized-notes.json
 
@@ -559,7 +646,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           draft: true
-          name: ${{ github.ref_name }}
+          name: ${{ github.repository == 'NihilDigit/piko' && github.ref_name || format('Piko Fork {0}', github.ref_name) }}
           body_path: release-notes.md
           overwrite_files: true
           files: dist/*

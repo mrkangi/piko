@@ -15,9 +15,11 @@ import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SelectAll
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SwipeVertical
 import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.input.key.Key
@@ -32,13 +34,16 @@ import dev.piko.data.repository.PathBreadcrumb
 import dev.piko.data.repository.isPlayableVideo
 import dev.piko.data.repository.isPreviewableImage
 import dev.piko.shared.data.DriveLibrary
-import dev.piko.shared.data.LocalLocation
 import dev.piko.shared.data.formatLocalPathForDisplay
 import dev.piko.shared.data.isArchiveVolume
 import dev.piko.shared.data.isExtractableArchive
 import dev.piko.shared.data.isImportPreview
 import dev.piko.shared.data.isLocal
 import dev.piko.shared.data.isLocalMountRoot
+import dev.piko.shared.data.isNetworkMount
+import dev.piko.shared.data.isVirtual
+import dev.piko.shared.data.JellyfinLocation
+import dev.piko.shared.data.PlexLocation
 import dev.piko.shared.data.isVaulted
 import dev.piko.shared.i18n.tr
 import dev.piko.shared.naming.av.hasAvCode
@@ -59,7 +64,7 @@ internal val DriveViewMode.paletteLabel: String
     }
 
 internal fun commandPlaceOf(state: DriveScreenState, stackDepth: Int): CommandPlace = when {
-    state.isLocalPlace -> CommandPlace.LOCAL
+    state.isLocalPlace || state.isDevicePlace || state.isLanPlace || state.isJellyfinPlace || state.isPlexPlace -> CommandPlace.LOCAL
     state.importPreviewView != null -> CommandPlace.IMPORT_PREVIEW
     state.archiveView != null -> CommandPlace.ARCHIVE
     state.libraryView == DriveLibrary.TRASH -> CommandPlace.TRASH
@@ -139,6 +144,11 @@ internal class DriveItemActionIntents(
     val onRevealFromGalleryOrLibrary: (FileStat) -> Unit,
     val onRevealLocalInFileManager: (String) -> Unit,
     val onUnmountLocal: (String) -> Unit,
+    val onUnmountJellyfin: (String) -> Unit,
+    val onUnmountPlex: (String) -> Unit,
+    val onManagePlex: () -> Unit,
+    val onScanJellyfinLibrary: (String, String) -> Unit,
+    val onScanPlexLibrary: (String, String) -> Unit,
 )
 
 internal fun buildArchiveEntryActions(
@@ -227,7 +237,7 @@ internal fun buildSelectionActions(
             download = DriveActions.download { intents.onDownload(files.filterNot { it.isUploading }, false) }.takeIf { commands.download },
             share = DriveActions.share { intents.onShare(settled) }.takeIf { commands.share },
             rename = DriveActions.batchRename { intents.onBatchRename(settled, false) }.takeIf { commands.rename },
-            star = DriveActions.star(
+            star = if (settled.any { PlexLocation.isPlex(it.id) }) null else DriveActions.star(
                 starred = settled.all { it.isStarred },
                 onClick = {
                     val nextStarred = !settled.all { it.isStarred }
@@ -303,7 +313,7 @@ internal fun buildDriveOperations(
     if (library == DriveLibrary.DUPLICATES && file.isFolder) {
         return listOf(DriveActions.revealInDrive { intents.onRevealFromGalleryOrLibrary(file) })
     }
-    if (targets.any { it.isLocal }) return buildList {
+    if (targets.any { it.isVirtual }) return buildList {
         if (targets.size == 1 && intents.galleryActive && file.parentId != intents.activeFolderId) {
             add(
                 SheetAction(
@@ -338,7 +348,7 @@ internal fun buildDriveOperations(
                     ),
                 )
             }
-        } else if (file.isLocal) {
+        } else if (file.isVirtual) {
             if (file.isPlayableVideo()) {
                 add(
                     SheetAction(
@@ -381,6 +391,30 @@ internal fun buildDriveOperations(
                         ),
                     )
                 }
+                if (file.params["jellyfin_library"] == "1") {
+                    JellyfinLocation.of(file.id)?.let { jellyfin ->
+                        add(
+                            SheetAction(
+                                Icons.Outlined.Refresh,
+                                tr("扫描媒体库", "Scan library", "ライブラリをスキャン", "라이브러리 스캔", "掃描媒體庫"),
+                                { intents.onScanJellyfinLibrary(jellyfin.serverId, jellyfin.itemId) },
+                                group = ActionGroup.Manage,
+                            ),
+                        )
+                    }
+                }
+                if (file.params["plex_library"] == "1") {
+                    PlexLocation.of(file.id)?.let { plex ->
+                        add(
+                            SheetAction(
+                                Icons.Outlined.Refresh,
+                                tr("扫描媒体库", "Scan library", "ライブラリをスキャン", "라이브러리 스캔", "掃描媒體庫"),
+                                { intents.onScanPlexLibrary(plex.mountId, plex.sectionId.orEmpty()) },
+                                group = ActionGroup.Manage,
+                            ),
+                        )
+                    }
+                }
                 if (file.isLocalMountRoot) {
                     add(
                         DriveActions.pin(
@@ -391,7 +425,7 @@ internal fun buildDriveOperations(
                 }
             }
             val rawLocalPath = file.params["local_path"].orEmpty()
-            if (!rawLocalPath.startsWith("content://")) {
+            if (file.isLocal && !file.isNetworkMount && !rawLocalPath.startsWith("content://")) {
                 add(
                     SheetAction(
                         Icons.Outlined.FolderOpen,
@@ -401,7 +435,7 @@ internal fun buildDriveOperations(
                     ),
                 )
             }
-            if (!file.isFolder && intents.isSpoilerBlurEnabled && file.previewImageCoverUrl().isNotEmpty()) {
+            if (file.isLocal && !file.isFolder && intents.isSpoilerBlurEnabled && file.previewImageCoverUrl().isNotEmpty()) {
                 add(DriveActions.previewVisibility(hidden = file.id !in state.revealedFileIds, onClick = { state.toggleSpoiler(file.id) }))
             }
             if (file.isLocalMountRoot) {
@@ -411,6 +445,36 @@ internal fun buildDriveOperations(
                         tr("取消挂载", "Unmount", "マウント解除", "마운트 해제", "取消掛載"),
                         { intents.onUnmountLocal(file.id) },
                         destructive = true,
+                    ),
+                )
+            }
+            val jellyfin = JellyfinLocation.of(file.id)
+            if (jellyfin != null && jellyfin.itemId.isEmpty()) {
+                add(
+                    SheetAction(
+                        Icons.Outlined.LinkOff,
+                        tr("移除服务器", "Remove server", "サーバーを削除", "서버 제거", "移除伺服器"),
+                        { intents.onUnmountJellyfin(jellyfin.serverId) },
+                        destructive = true,
+                    ),
+                )
+            }
+            val plex = PlexLocation.of(file.id)
+            if (plex != null && plex.node.isBlank()) {
+                add(
+                    SheetAction(
+                        Icons.Outlined.LinkOff,
+                        tr("移除服务器", "Remove server", "サーバーを削除", "서버 제거", "移除伺服器"),
+                        { intents.onUnmountPlex(plex.mountId) },
+                        destructive = true,
+                    ),
+                )
+                add(
+                    SheetAction(
+                        Icons.Outlined.Settings,
+                        tr("管理 Plex 账号", "Manage Plex accounts", "Plex アカウントを管理", "Plex 계정 관리", "管理 Plex 帳號"),
+                        { intents.onManagePlex() },
+                        group = ActionGroup.Manage,
                     ),
                 )
             }
@@ -504,6 +568,7 @@ internal fun buildDriveBackgroundActions(
     onPickFiles: () -> Unit,
     onPickFolder: () -> Unit,
     onOpenAddLink: () -> Unit,
+    onOpenLanShare: () -> Unit,
     onSelectAll: () -> Unit,
     onLibraryConfirm: (LibraryConfirm) -> Unit,
     onShowFolderProperties: () -> Unit,
@@ -555,10 +620,20 @@ internal fun buildDriveBackgroundActions(
     if (!state.isVirtualPlace) {
         if (hasClipboard) add(SheetAction(Icons.Outlined.ContentPaste, tr("粘贴", "Paste", "貼り付け", "붙여넣기", "貼上"), state::paste, group = ActionGroup.Refresh))
         add(SheetAction(Icons.Outlined.CreateNewFolder, tr("新建文件夹", "New folder", "新規フォルダー", "새 폴더", "新增資料夾"), onNewFolder, group = ActionGroup.Create))
-        mountAction?.let(::add)
         add(SheetAction(Icons.Outlined.UploadFile, tr("上传文件", "Upload files", "ファイルをアップロード", "파일 업로드", "上傳檔案"), onPickFiles, group = ActionGroup.Create))
         add(SheetAction(Icons.Outlined.DriveFolderUpload, tr("上传文件夹", "Upload folder", "フォルダーをアップロード", "폴더 업로드", "上傳資料夾"), onPickFolder, group = ActionGroup.Create))
         add(SheetAction(Icons.Outlined.Bolt, tr("添加链接", "Add link", "リンクを追加", "링크 추가", "新增連結"), onOpenAddLink, group = ActionGroup.Create))
+    }
+    if (!state.isLocalPlace && state.archiveView == null && state.importPreviewView == null && state.libraryView == null) {
+        mountAction?.let(::add)
+        add(
+            SheetAction(
+                Icons.Outlined.Wifi,
+                tr("局域网共享", "LAN sharing", "LAN 共有", "LAN 공유", "區域網路共享"),
+                onOpenLanShare,
+                group = ActionGroup.Create,
+            ),
+        )
     }
     add(SheetAction(Icons.Outlined.SelectAll, tr("全选", "Select all", "すべて選択", "모두 선택", "全選"), onSelectAll, group = ActionGroup.Select))
     addAll(libraryPageActions(state.libraryView, state.files.isEmpty(), onLibraryConfirm) { state.files.map { it.id } })
@@ -629,11 +704,11 @@ internal fun handleDriveKeyShortcut(
     }
     if (focusedFile != null && !state.isSelectionMode) {
         when {
-            (event.key == Key.Delete || (primary && event.key == Key.Backspace)) && !focusedFile.isLocal -> {
+            (event.key == Key.Delete || (primary && event.key == Key.Backspace)) && !focusedFile.isVirtual -> {
                 delete(listOf(focusedFile.id))
                 return true
             }
-            event.key == Key.F2 && !focusedFile.isLocal && !focusedFile.isUploading && !focusedFile.isImportPreview && !inTrash -> {
+            event.key == Key.F2 && !focusedFile.isVirtual && !focusedFile.isUploading && !focusedFile.isImportPreview && !inTrash -> {
                 onStartRename(focusedFile)
                 return true
             }
@@ -668,10 +743,10 @@ internal fun handleDriveKeyShortcut(
         event.key == Key.F5 || (primary && event.key == Key.R) -> onRefresh()
         primary && event.key == Key.A -> onSelectAll()
         primary && event.key == Key.Z && !event.isShiftPressed -> if (!onUndoLast()) return false
-        trashKey && state.isSelectionMode && state.selectedFileIds.any { !LocalLocation.isLocal(it) } ->
-            delete(state.selectedFileIds.filterNot(LocalLocation::isLocal))
+        trashKey && state.isSelectionMode && state.selectedFileIds.any { !dev.piko.shared.data.VirtualLocation.isVirtual(it) } ->
+            delete(state.selectedFileIds.filterNot(dev.piko.shared.data.VirtualLocation::isVirtual))
         event.key == Key.F2 && state.isSelectionMode && state.selectedFileIds.isNotEmpty() && !inTrash -> {
-            val targets = displayedFiles.filter { it.id in state.selectedFileIds && !it.isLocal && !it.isUploading && !it.isImportPreview }
+            val targets = displayedFiles.filter { it.id in state.selectedFileIds && !it.isVirtual && !it.isUploading && !it.isImportPreview }
             when {
                 targets.size == 1 -> onStartRename(targets.single())
                 targets.size > 1 -> {

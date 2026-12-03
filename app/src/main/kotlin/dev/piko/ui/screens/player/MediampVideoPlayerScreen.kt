@@ -25,13 +25,22 @@ import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import androidx.core.view.WindowCompat
 import dev.piko.MainActivity
 import dev.piko.R
+import dev.piko.shared.i18n.enCount
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import dev.piko.shared.media.player.isPlayerSubtitleName
+import dev.piko.shared.media.player.PlaybackBackend
 import dev.piko.ui.LocalPikoServices
+import dev.piko.ui.components.formatTimeMs
+import dev.piko.ui.components.toReadableSize
+import dev.piko.ui.platform.LocalPikoPlatform
+import dev.piko.ui.platform.VideoPreviewHandoffs
+import dev.piko.ui.theme.LocalAppearance
+import dev.piko.ui.theme.isDark
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -86,6 +95,12 @@ fun MediampVideoPlayerScreen(
     initialStartMillis: Long? = null,
     onBackClick: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 独立窗口（Quest 多面板、自由窗口）：尺寸与位置交给系统，不再强制转屏或抢占音频焦点。 */
+    standaloneWindow: Boolean = false,
+    /** 本窗口是否持有系统媒体控制。多窗口时只有当前聚焦的窗口建通知，避免几条通知打架。 */
+    ownsSystemMediaControls: Boolean = true,
+    /** 应用锁或多窗口锁定期间暂停播放；画面仍保留在组合里，解锁后可继续。 */
+    paused: Boolean = false,
 ) {
     val app = PikoApplication.instance
     val context = LocalContext.current
@@ -93,14 +108,26 @@ fun MediampVideoPlayerScreen(
     val driveRepo = app.driveRepository
 
     var siblingVideos by remember(initialFileId) { mutableStateOf<List<FileStat>>(emptyList()) }
+    var siblingLoaded by remember(initialFileId) { mutableStateOf(false) }
 
     val preferences = LocalPikoServices.current.preferences
-    val backend = remember {
+    // 从移动端长按预览进入时，预览播放器已经在放这一条。接管它和它的代理流，
+    // 详情页首帧直接沿用原会话，不再重新 prepare/open。
+    val handoff = remember(initialFileId) { VideoPreviewHandoffs.take(initialFileId) }
+    val ownBackend = remember(handoff) {
+        if (handoff != null) return@remember null
         // 启动时已读过偏好，DataStore 有缓存，first() 不等磁盘
         val hardwareDecoding = runBlocking { preferences.hardwareDecodingFlow.first() }
-        MpvPlaybackBackend(context.applicationContext, hardwareDecoding = hardwareDecoding)
+        val compatibleHardwareDecoding = runBlocking { preferences.compatibleHardwareDecodingFlow.first() }
+        MpvPlaybackBackend(
+            context.applicationContext,
+            hardwareDecoding = hardwareDecoding,
+            compatibleHardwareDecoding = compatibleHardwareDecoding,
+            reducedCache = standaloneWindow,
+        )
     }
-    val state = remember(initialFileId) {
+    val backend: PlaybackBackend = handoff?.backend ?: requireNotNull(ownBackend)
+    val state = remember(initialFileId, handoff) {
         PlayerScreenState(
             repository = app.mediampMediaRepository,
             backend = backend,
@@ -109,6 +136,7 @@ fun MediampVideoPlayerScreen(
             initialFileName = initialFileName,
             initialLocalPath = initialLocalPath,
             initialStartMillis = initialStartMillis,
+            initialAdopted = handoff?.adopt(),
             resolveLocalPath = { fileId, hint ->
                 // SAF 目录里的下载是 content: URI，File 判断不了存在与否，交给后端去打开
                 hint?.takeIf { it.startsWith("content:") || File(it).exists() }
@@ -118,11 +146,44 @@ fun MediampVideoPlayerScreen(
             defaultMaxHeight = { preferences.playbackMaxHeightFlow.first() },
         )
     }
+    val seekPreviewSupport = LocalPikoPlatform.current.seekPreviews
+    val seekPreviewController = remember(seekPreviewSupport) {
+        seekPreviewSupport?.let { SeekPreviewController(scope, it) }
+    }
     DisposableEffect(state) {
         onDispose { state.release() }
     }
-    DisposableEffect(backend) {
-        onDispose { backend.release() }
+    DisposableEffect(seekPreviewController) {
+        onDispose { seekPreviewController?.release() }
+    }
+    val seekPreviewSource = if (state.isImage) {
+        null
+    } else {
+        SeekPreviewSource(
+            fileId = state.fileId,
+            localPath = state.localPlaybackPath,
+            isLocal = state.isLocalPlayback,
+            remoteUrl = state.mediaInfo?.currentUrl?.takeIf { it.startsWith("http://") || it.startsWith("https://") },
+            preferRandomAccess = state.mediaInfo?.gcid?.isNotBlank() == true,
+        )
+    }
+    LaunchedEffect(seekPreviewController, seekPreviewSource) {
+        seekPreviewController?.bind(seekPreviewSource)
+    }
+    DisposableEffect(backend, handoff) {
+        onDispose {
+            if (handoff != null) handoff.release() else (backend as MpvPlaybackBackend).release()
+        }
+    }
+    var resumeAfterLock by remember { mutableStateOf(false) }
+    LaunchedEffect(paused) {
+        if (paused) {
+            resumeAfterLock = state.isPlaying
+            state.pause()
+        } else if (resumeAfterLock) {
+            resumeAfterLock = false
+            state.play()
+        }
     }
 
     // 是否处于主动开启的沉浸全屏。原先把 isLandscape 当全屏只适合手机：平板本来就是横屏，或手机开启自动旋转后
@@ -133,13 +194,15 @@ fun MediampVideoPlayerScreen(
 
     // 全屏时屏幕方向跟着片子走：横片横屏，竖片竖屏。与桌面端转画面时窗口横竖对调是同一件事
     fun enterFullscreen(landscapeVideo: Boolean) {
+        // 独立窗口的宽高由用户在空间里拖，不再动 Activity 的方向
+        if (standaloneWindow) return
         isFullscreen = true
         if (landscapeVideo) orientationController.setLandscape() else orientationController.setPortraitFullscreen()
     }
 
     fun exitFullscreen() {
         isFullscreen = false
-        orientationController.resetOrientation()
+        if (!standaloneWindow) orientationController.resetOrientation()
     }
     val brightness = rememberWindowBrightness()
     val mediaVolume = rememberMediaVolume()
@@ -154,11 +217,13 @@ fun MediampVideoPlayerScreen(
         val siblings = driveRepo.siblingMedia(initialFileId)
         siblingVideos = siblings.videos
         state.playlist = playlistOf(siblingVideos, app.sessionManager, siblings.subtitles)
+        siblingLoaded = true
     }
 
     // 内存任务表 App 重启就空：同目录元数据到了之后，用磁盘再验一次，
     // 下好的片子直接从当前位置换到本地文件，不必再从云端取流
-    LaunchedEffect(state.fileId, siblingVideos) {
+    LaunchedEffect(state.fileId, siblingVideos, handoff) {
+        if (handoff != null) return@LaunchedEffect
         if (state.isLocalPlayback) return@LaunchedEffect
         val stat = siblingVideos.find { it.id == state.fileId } ?: return@LaunchedEffect
         app.downloadManager.findCompletedLocalPath(stat)?.let(state::useLocalCopy)
@@ -225,14 +290,16 @@ fun MediampVideoPlayerScreen(
             }
             .build()
     }
-    LaunchedEffect(audioManager, audioFocusRequest, state.isPlaying, state.isImage) {
-        if (!state.isImage && state.isPlaying) {
+    // 多窗口默认混音：各窗口都不申请独占焦点，几路声音一起出，用户不想听就自己暂停或调音量。
+    // 单窗口仍按原来的方式申请焦点，蓝牙耳机按键与来电打断照旧。
+    LaunchedEffect(audioManager, audioFocusRequest, state.isPlaying, state.isImage, standaloneWindow) {
+        if (!standaloneWindow && !state.isImage && state.isPlaying) {
             runCatching { audioManager?.requestAudioFocus(audioFocusRequest) }
         }
     }
-    DisposableEffect(audioManager, audioFocusRequest) {
+    DisposableEffect(audioManager, audioFocusRequest, standaloneWindow) {
         onDispose {
-            runCatching { audioManager?.abandonAudioFocusRequest(audioFocusRequest) }
+            if (!standaloneWindow) runCatching { audioManager?.abandonAudioFocusRequest(audioFocusRequest) }
         }
     }
 
@@ -314,12 +381,21 @@ fun MediampVideoPlayerScreen(
             isActive = true
         }
     }
+    // 关闭的可能是没拿到焦点的那个窗口，别把当前持有者的通知一起取消
+    val ownsMediaControlsNow by androidx.compose.runtime.rememberUpdatedState(ownsSystemMediaControls)
     DisposableEffect(mediaSession) {
         onDispose {
-            runCatching { notificationManager.cancel(MEDIA_NOTIFICATION_ID) }
-            mediaSession.isActive = false
+            if (ownsMediaControlsNow) {
+                runCatching { notificationManager.cancel(MEDIA_NOTIFICATION_ID) }
+                mediaSession.isActive = false
+            }
             mediaSession.release()
         }
+    }
+    // 多窗口同时播放时，系统媒体会话与通知只由当前聚焦的窗口持有：
+    // 焦点换到另一个面板后，上一个窗口的交出去，下一窗口用同一条通知 ID 覆盖成自己的内容
+    LaunchedEffect(mediaSession, ownsSystemMediaControls) {
+        mediaSession.isActive = ownsSystemMediaControls
     }
     val artistLabel = remember(state.currentEntry, state.title) {
         state.currentEntry?.sectionLabel?.takeIf { it.isNotBlank() && it != state.title } ?: "Piko"
@@ -339,8 +415,8 @@ fun MediampVideoPlayerScreen(
             runCatching { notificationManager.cancel(MEDIA_NOTIFICATION_ID) }
         }
     }
-    LaunchedEffect(mediaSession, state.title, artistLabel, state.isPlaying, state.isImage) {
-        if (!state.isImage && state.title.isNotEmpty()) {
+    LaunchedEffect(mediaSession, state.title, artistLabel, state.isPlaying, state.isImage, ownsSystemMediaControls) {
+        if (ownsSystemMediaControls && !state.isImage && state.title.isNotEmpty()) {
             val hasPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                 ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
             if (hasPermission) {
@@ -366,7 +442,7 @@ fun MediampVideoPlayerScreen(
             }
         }
     }
-    LaunchedEffect(mediaSession, state) {
+    LaunchedEffect(mediaSession, state, ownsSystemMediaControls) {
         snapshotFlow {
             Triple(
                 state.isPlaying,
@@ -381,7 +457,7 @@ fun MediampVideoPlayerScreen(
             val (playing, loading, posSeconds) = playInfo
             val (speed, navFlags, isImg) = extraInfo
             val (hasPrev, hasNext) = navFlags
-            if (!isImg) {
+            if (ownsSystemMediaControls && !isImg) {
                 var actions = PlaybackState.ACTION_PLAY or
                     PlaybackState.ACTION_PAUSE or
                     PlaybackState.ACTION_PLAY_PAUSE or
@@ -410,29 +486,52 @@ fun MediampVideoPlayerScreen(
         if (isFullscreen) exitFullscreen() else onBackClick()
     }
 
+    val configuration = LocalConfiguration.current
+    val inlineDetail = !standaloneWindow && !isFullscreen && !state.isImage &&
+        configuration.screenWidthDp < configuration.screenHeightDp
+    val appDark = LocalAppearance.current.isDark()
+    DisposableEffect(inlineDetail, appDark) {
+        val window = context.findActivity()?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        controller?.isAppearanceLightStatusBars = if (inlineDetail) false else !appDark
+        onDispose { controller?.isAppearanceLightStatusBars = !appDark }
+    }
+
+    val upNext = remember(state.playlist, state.fileId) {
+        upNextEntries(state.playlist, state.fileId)
+    }
+    val currentEntry = state.currentEntry
+    val metadata = remember(currentEntry, state.durationMillis, upNext.size, siblingLoaded, state.isLocalPlayback) {
+        buildList {
+            currentEntry?.sectionLabel?.takeIf { it.isNotBlank() }?.let(::add)
+            if (siblingLoaded) {
+                add(tr("本目录 ${upNext.size + 1} 个视频", "${enCount(upNext.size + 1, "video")} in this folder", "このフォルダーに動画 ${upNext.size + 1} 本", "이 폴더의 동영상 ${upNext.size + 1}개", "本資料夾 ${upNext.size + 1} 部影片"))
+            }
+            currentEntry?.size?.takeIf { it > 0L }?.let { add(it.toReadableSize()) }
+            state.durationMillis.takeIf { it > 0L }?.let {
+                add(tr("时长 ${formatTimeMs(it)}", "Duration ${formatTimeMs(it)}", "長さ ${formatTimeMs(it)}", "길이 ${formatTimeMs(it)}", "時長 ${formatTimeMs(it)}"))
+            }
+            if (state.isLocalPlayback) {
+                add(tr("本地文件", "Local file", "ローカルファイル", "로컬 파일", "本機檔案"))
+            }
+        }.joinToString(" · ")
+    }
+    val playerFileActions = rememberPlayerFileActions(state.fileId, state.isLocalPlayback) { message ->
+        scope.launch { snackbarHostState.showSnackbar(message, withDismissAction = true) }
+    }
+
     val leave = {
         orientationController.resetOrientation()
         onBackClick()
     }
 
-    Box(modifier.fillMaxSize().background(Color.Black)) {
-        if (state.isImage) {
-            AsyncImage(
-                model = state.mediaInfo?.currentUrl,
-                contentDescription = state.title,
-                modifier = Modifier.fillMaxSize(),
-            )
-            PlayerTheme {
-                PlayerTopBar(
-                    title = state.title,
-                    episodeLabel = null,
-                    isLocalPlayback = state.isLocalPlayback,
-                    onBackClick = leave,
-                    modifier = Modifier.align(Alignment.TopCenter),
-                )
+    val playerContent: @Composable (Modifier, Modifier, Boolean) -> Unit = { stageModifier, videoModifier, embedded ->
+        Box(stageModifier.background(Color.Black)) {
+            if (handoff != null) {
+                handoff.support.Surface(handoff.backend, videoModifier)
+            } else {
+                MpvVideoSurface(backend as MpvPlaybackBackend, videoModifier)
             }
-        } else {
-            MpvVideoSurface(backend, Modifier.fillMaxSize())
 
             MobilePlayerControls(
                 title = state.title,
@@ -442,12 +541,20 @@ fun MediampVideoPlayerScreen(
                 positionMillis = state.positionMillis,
                 durationMillis = state.durationMillis,
                 bufferedPositionMillis = state.bufferedPositionMillis,
+                seekPreviewController = seekPreviewController,
                 playbackSpeed = state.playbackSpeed,
                 aspectRatio = state.aspectRatio,
+                vrMode = state.vrMode.takeIf { state.supportsVrMode },
+                onVrModeChange = state::updateVrMode,
+                onVrPan = state::panVr,
+                onVrZoom = state::zoomVr,
+                decodeMode = state.decodeMode.takeIf { state.decodeModeOptions.isNotEmpty() },
+                onDecodeModeChange = state::selectDecodeMode,
                 cropRegion = state.cropRegion,
                 videoAspect = state.videoAspect,
                 qualityOptions = state.qualityOptions,
                 currentQuality = state.currentQuality,
+                qualitySwitchTarget = state.switchingQuality,
                 errorMessage = state.errorMessage,
                 resumedFromMillis = state.resumedFromMillis,
                 onPlayPause = state::togglePlayPause,
@@ -460,9 +567,14 @@ fun MediampVideoPlayerScreen(
                 onRestartFromBeginning = state::restartFromBeginning,
                 onBack = leave,
                 // 比例还没拿到时按横片进，与原先一律横屏全屏相同
-                onToggleFullscreen = { if (isFullscreen) exitFullscreen() else enterFullscreen(state.isLandscapeVideo != false) },
+                onToggleFullscreen = {
+                    if (!standaloneWindow) {
+                        if (isFullscreen) exitFullscreen() else enterFullscreen(state.isLandscapeVideo != false)
+                    }
+                },
                 isFullscreen = isFullscreen,
-                isLandscapeVideo = state.isLandscapeVideo,
+                showFullscreenToggle = !standaloneWindow,
+                embedded = embedded,
                 playlist = state.playlist,
                 currentFileId = state.fileId,
                 hasPrevious = state.previousEntry != null,
@@ -484,10 +596,10 @@ fun MediampVideoPlayerScreen(
                 onSelectSubtitleTrack = state::selectSubtitleTrack,
                 brightness = brightness,
                 volume = mediaVolume,
-                snackbarHost = { SnackbarHost(snackbarHostState) },
-                fileActions = rememberPlayerFileActions(state.fileId, state.isLocalPlayback) { message ->
-                    scope.launch { snackbarHostState.showSnackbar(message, withDismissAction = true) }
+                snackbarHost = {
+                    if (!embedded) SnackbarHost(snackbarHostState)
                 },
+                fileActions = playerFileActions,
                 rotationDegrees = state.rotationDegrees.takeIf { state.supportsRotation },
                 onRotationChange = { degrees ->
                     // 转了 90 度，片子横竖对调。全屏时屏幕跟着换方向；不在全屏时只转画面，页面照旧，
@@ -501,6 +613,43 @@ fun MediampVideoPlayerScreen(
                 onPickDriveSubtitle = { file: FileStat -> state.addDriveSubtitle(file.id, file.name) }
                     .takeIf { state.canAddSubtitle },
             )
+        }
+    }
+
+    Box(modifier.fillMaxSize().background(Color.Black)) {
+        if (state.isImage) {
+            AsyncImage(
+                model = state.mediaInfo?.currentUrl,
+                contentDescription = state.title,
+                modifier = Modifier.fillMaxSize(),
+            )
+            PlayerTheme {
+                PlayerTopBar(
+                    title = state.title,
+                    episodeLabel = null,
+                    isLocalPlayback = state.isLocalPlayback,
+                    onBackClick = leave,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
+            }
+        } else if (inlineDetail) {
+            VideoDetailPage(
+                title = state.title,
+                metadata = metadata,
+                currentFileId = state.fileId,
+                actions = playerFileActions,
+                upNext = upNext,
+                isSpoilerBlurred = isSpoilerBlurEnabled,
+                playlistLoading = !siblingLoaded,
+                videoAspect = state.videoAspect,
+                snackbarHostState = snackbarHostState,
+                onSelectEntry = state::playEntry,
+                player = { stageModifier, videoModifier ->
+                    playerContent(stageModifier, videoModifier, true)
+                },
+            )
+        } else {
+            playerContent(Modifier.fillMaxSize(), Modifier.fillMaxSize(), false)
         }
     }
 }

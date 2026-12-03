@@ -1,24 +1,37 @@
 package dev.piko.ui.screens.drive
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Close
@@ -31,9 +44,11 @@ import androidx.compose.material.icons.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
 import androidx.compose.material.icons.outlined.DriveFolderUpload
 import androidx.compose.material.icons.outlined.FileCopy
+import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PieChart
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RestoreFromTrash
@@ -42,33 +57,35 @@ import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.SwipeVertical
 import androidx.compose.material.icons.outlined.Tab
 import androidx.compose.material.icons.outlined.UploadFile
-import androidx.compose.material3.FloatingActionButtonMenu
-import androidx.compose.material3.FloatingActionButtonMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.ToggleFloatingActionButton
-import androidx.compose.material3.ToggleFloatingActionButtonDefaults.animateIcon
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.backhandler.BackHandler
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.piko.data.repository.PathBreadcrumb
+import dev.piko.data.repository.FileSortOrder
+import dev.piko.data.repository.label
 import dev.piko.shared.data.DriveLibrary
+import dev.piko.shared.data.field
 import dev.piko.shared.data.isDriveFolderId
 import dev.piko.shared.i18n.tr
 import dev.piko.shared.naming.av.hasAvCode
@@ -85,23 +102,24 @@ import dev.piko.ui.components.ActionGroup
 import dev.piko.ui.components.AdaptiveBar
 import dev.piko.ui.components.BarItem
 import dev.piko.ui.components.ContributePaletteItems
+import dev.piko.ui.components.DetailActions
+import dev.piko.ui.components.OverflowMenu
 import dev.piko.ui.components.PaletteItem
-import dev.piko.ui.components.PendingBadge
 import dev.piko.ui.components.PinnedPriority
-import dev.piko.ui.components.PrimaryActionFab
+import dev.piko.ui.components.PikoSheet
 import dev.piko.ui.components.SheetAction
 import dev.piko.ui.components.TooltipIconButton
 import dev.piko.ui.components.iconBarItem
 import dev.piko.ui.components.islandTopStart
+import dev.piko.ui.components.layoutActions
 import dev.piko.ui.i18n.stringResource
 import dev.piko.ui.platform.ShortcutModifier
 import dev.piko.ui.resources.Res
-import dev.piko.ui.resources.text_new_folder
 import dev.piko.ui.resources.text_paste
-import dev.piko.ui.resources.text_upload_files
 import dev.piko.ui.theme.IslandCorner
 import dev.piko.ui.theme.IslandGap
 import dev.piko.ui.theme.islandHeader
+import dev.piko.ui.workbench.WorkspaceControls
 import io.github.nihildigit.pikpak.FileStat
 
 @Composable
@@ -326,6 +344,160 @@ internal fun DriveDesktopHeader(
     }
 }
 
+/** 手机浏览态顶栏：标题与分区放一行，搜索、新建与标签总览贴右；工具条另起 40dp。 */
+@Composable
+private fun CompactBrowseTopBar(
+    title: String,
+    currentSection: String?,
+    sections: List<String>,
+    onSectionSelected: (Int) -> Unit,
+    navigationIcon: (@Composable () -> Unit)?,
+    onSearch: () -> Unit,
+    addAction: SheetAction?,
+    collapsed: Boolean,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top))
+            .height(if (collapsed) 52.dp else 56.dp)
+            .padding(start = 4.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        navigationIcon?.invoke()
+        Column(Modifier.weight(1f).padding(start = 8.dp, end = 4.dp)) {
+            Text(
+                text = title,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = if (collapsed) MaterialTheme.typography.titleMediumEmphasized else MaterialTheme.typography.titleLargeEmphasized,
+            )
+            if (!collapsed) SectionJumper(currentSection, sections, onSectionSelected, compact = true)
+        }
+        CompactIconButton(Icons.Outlined.Search, tr("搜索", "Search", "検索", "검색", "搜尋"), onSearch, size = 40.dp)
+        addAction?.let { action ->
+            CompactIconButton(action.icon, action.label, action.onClick, destructive = action.destructive, size = 40.dp)
+        }
+        WorkspaceControls(compact = true)
+    }
+}
+
+@Composable
+private fun CompactIconButton(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    selected: Boolean = false,
+    destructive: Boolean = false,
+    size: Dp = 32.dp,
+) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(if (selected) colors.secondaryContainer else Color.Transparent)
+            .clickable(onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = when {
+                destructive -> colors.error
+                selected -> colors.onSecondaryContainer
+                else -> colors.onSurfaceVariant
+            },
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun CompactSortChip(state: DriveScreenState) {
+    var open by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier
+            .height(30.dp)
+            .clip(RoundedCornerShape(15.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .clickable { open = true }
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.AutoMirrored.Outlined.Sort, contentDescription = null, modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = state.sortOrder.field.label,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Icon(Icons.Outlined.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    OverflowMenu(
+        expanded = open,
+        onDismiss = { open = false },
+        actions = sortOverflowActions(
+            sortOrder = state.sortOrder,
+            onSortChange = state::changeSortOrder,
+            perFolderSort = state.perFolderSort,
+            onPerFolderSortChange = state::setPerFolderSortEnabled,
+            foldersFirst = state.foldersFirst,
+            onFoldersFirstChange = state::updateFoldersFirst,
+        ),
+    )
+}
+
+@Composable
+private fun CompactDriveTools(
+    state: DriveScreenState,
+    viewMode: DriveViewMode,
+    tileSize: TileSize,
+    onViewModeChange: (DriveViewMode) -> Unit,
+    onTileSizeChange: (TileSize) -> Unit,
+    moreActions: List<SheetAction>,
+) {
+    var filterOpen by remember { mutableStateOf(false) }
+    var viewOpen by remember { mutableStateOf(false) }
+    var moreOpen by remember { mutableStateOf(false) }
+    val showFilter = state.typeFilter != null || state.availableTypes.size > 1
+
+    Row(
+        modifier = Modifier.fillMaxWidth().height(40.dp).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        CompactSortChip(state)
+        if (showFilter) {
+            Box {
+                CompactIconButton(Icons.Outlined.FilterList, tr("筛选", "Filter", "絞り込み", "필터", "篩選"), { filterOpen = true })
+                OverflowMenu(
+                    expanded = filterOpen,
+                    onDismiss = { filterOpen = false },
+                    actions = typeFilterOverflowActions(state.typeFilter, state.availableTypes, state::updateTypeFilter),
+                )
+            }
+        }
+        Box {
+            CompactIconButton(viewMode.icon(selected = true), tr("视图", "View", "表示", "보기", "檢視"), { viewOpen = true })
+            OverflowMenu(
+                expanded = viewOpen,
+                onDismiss = { viewOpen = false },
+                actions = viewModeOverflowActions(viewMode, onViewModeChange) + tileSizeActions(viewMode, tileSize, onTileSizeChange),
+            )
+        }
+        Spacer(Modifier.weight(1f))
+        if (moreActions.isNotEmpty()) {
+            Box {
+                CompactIconButton(Icons.Outlined.MoreHoriz, tr("更多", "More", "その他", "더 보기", "更多"), { moreOpen = true })
+                OverflowMenu(expanded = moreOpen, onDismiss = { moreOpen = false }, actions = moreActions)
+            }
+        }
+    }
+}
+
 @Composable
 internal fun DriveCompactHeader(
     state: DriveScreenState,
@@ -348,6 +520,7 @@ internal fun DriveCompactHeader(
     feedShown: Boolean,
     feedStashed: Boolean,
     hasFeedEntry: Boolean,
+    viewMode: DriveViewMode,
     tileSize: TileSize,
     onSelectAll: () -> Unit,
     onOpenSelectionActions: () -> Unit,
@@ -361,8 +534,11 @@ internal fun DriveCompactHeader(
     onDuplicateKindChange: (DuplicateKind) -> Unit,
     onGalleryShownChange: ((Boolean) -> Unit)?,
     onFeedShownChange: ((Boolean) -> Unit)?,
+    onViewModeChange: (DriveViewMode) -> Unit,
     onTileSizeChange: (TileSize) -> Unit,
     onGalleryShowImagesChange: (Boolean) -> Unit,
+    addAction: SheetAction?,
+    toolsCollapsed: Boolean,
 ) {
     val isSearchOpen = state.isSearchOpen
     Column {
@@ -383,13 +559,11 @@ internal fun DriveCompactHeader(
                 onStartGlobalSearch = state::startGlobalSearch,
                 onCancelGlobalSearch = state::cancelGlobalSearch,
             )
-            else -> DriveBrowseTopBar(
-                scrollBehavior = scrollBehavior,
+            else -> CompactBrowseTopBar(
                 title = if (folderStack.size <= rootDepth) rootTitle ?: activeFolder.localizedName else activeFolder.localizedName,
                 currentSection = currentSection.takeUnless { galleryActive },
                 sections = if (galleryActive) emptyList() else state.sectionHeaders.map { it.value.menuLabel },
                 onSectionSelected = onJumpToSection,
-                moreActions = emptyList(),
                 navigationIcon = when {
                     inDuplicates && onCloseContext != null && folderStack.size <= rootDepth -> {
                         { TooltipIconButton(Icons.Outlined.Close, tr("结束查重", "End duplicate search", "重複検索を終了", "중복 검색 종료", "結束重複檔案搜尋"), onCloseContext) }
@@ -409,52 +583,34 @@ internal fun DriveCompactHeader(
                     }
                     else -> null
                 },
-                actions = listOf(
-                    iconBarItem(Icons.Outlined.Search, tr("搜索", "Search", "検索", "검색", "搜尋"), state::openSearch, priority = 30, shortcut = shortcuts.label("F")),
-                ),
+                onSearch = state::openSearch,
+                addAction = addAction,
+                collapsed = toolsCollapsed,
             )
         }
-        val hasMobileCommands = commands.paste || commands.findDuplicates || commands.canonicalNaming ||
-            commands.gallery || galleryActive || (commands.feed && hasFeedEntry)
-        val showMobileCommandBar = !isSearchOpen &&
-            if (inDuplicates) duplicateState != null && !duplicateState.isScanning else hasMobileCommands
-        if (showMobileCommandBar) {
-            AdaptiveBar(
-                modifier = Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 8.dp),
-                leading = if (inDuplicates && duplicateState != null && !duplicateState.isScanning) {
-                    duplicateCommandBarLeading(
+        val showDuplicateBar = !isSearchOpen && inDuplicates && duplicateState != null && !duplicateState.isScanning
+        val showTools = !isSearchOpen && !state.isSelectionMode
+        AnimatedVisibility(
+            visible = showTools && !toolsCollapsed,
+            enter = expandVertically(),
+            exit = shrinkVertically(),
+        ) {
+            if (showDuplicateBar) {
+                AdaptiveBar(
+                    modifier = Modifier.fillMaxWidth().height(40.dp).padding(horizontal = 8.dp),
+                    leading = duplicateCommandBarLeading(
                         finder = duplicateState,
                         selectedKind = duplicateReport.kind,
                         onKindChange = onDuplicateKindChange,
                         reportView = duplicateReport,
                         selectedIds = selectedIdSet,
                         onSelectIds = { ids -> if (ids.isEmpty()) state.exitSelection() else state.selectOnly(ids) },
-                    )
-                } else buildList {
-                    if (commands.paste) {
-                        add(
-                            BarItem("paste", 80, listOf(SheetAction(Icons.Outlined.ContentPaste, tr("粘贴", "Paste", "貼り付け", "붙여넣기", "貼上"), state::paste, group = ActionGroup.Edit))) {
-                                BarTextButton(Icons.Outlined.ContentPaste, tr("粘贴", "Paste", "貼り付け", "붙여넣기", "貼上"), state::paste)
-                            },
-                        )
-                    }
-                    if (commands.findDuplicates) {
-                        val action = DriveActions.findDuplicates(onFindDuplicates)
-                        add(BarItem("findDuplicates", 60, listOf(action)) { BarTextButton(action.icon, action.label, onFindDuplicates) })
-                    }
-                    if (commands.canonicalNaming) {
-                        val action = DriveActions.canonicalName(onCanonicalNaming)
-                        add(BarItem("canonicalNaming", 55, listOf(action)) { BarTextButton(action.icon, action.label, onCanonicalNaming) })
-                    }
-                },
-                moreActions = if (inDuplicates && duplicateState != null) {
-                    listOf(
+                    ),
+                    moreActions = listOf(
                         SheetAction(Icons.Outlined.Refresh, tr("重新扫描", "Scan again", "再検索", "다시 검색", "重新掃描"), duplicateState::rescan, group = ActionGroup.Refresh),
                         SheetAction(Icons.Outlined.Close, tr("结束查重", "End duplicate search", "重複検索を終了", "중복 검색 종료", "結束重複檔案搜尋"), onCloseContext ?: onEndDuplicateSession, group = ActionGroup.Refresh),
-                    )
-                } else emptyList(),
-                trailing = buildList {
-                    if (commands.gallery || galleryActive || (commands.feed && hasFeedEntry)) {
+                    ),
+                    trailing = buildList {
                         add(
                             BarItem(key = "explore", priority = PinnedPriority) {
                                 ExploreToggleGroup(
@@ -469,12 +625,50 @@ internal fun DriveCompactHeader(
                                 )
                             },
                         )
+                    },
+                    moreAfterLeading = true,
+                    moreIcon = Icons.Outlined.MoreHoriz,
+                    gap = 4.dp,
+                )
+            } else {
+                val moreActions = buildList {
+                    if (commands.paste) {
+                        add(SheetAction(Icons.Outlined.ContentPaste, stringResource(Res.string.text_paste), state::paste, group = ActionGroup.Edit))
                     }
-                },
-                moreAfterLeading = true,
-                moreIcon = Icons.Outlined.MoreHoriz,
-                gap = 4.dp,
-            )
+                    if (commands.findDuplicates) add(DriveActions.findDuplicates(onFindDuplicates))
+                    if (commands.canonicalNaming) add(DriveActions.canonicalName(onCanonicalNaming))
+                    if ((commands.gallery || galleryActive) && onGalleryShownChange != null) {
+                        add(
+                            SheetAction(
+                                Icons.Outlined.PhotoLibrary,
+                                tr("瀑布流", "Gallery", "ギャラリー", "갤러리", "瀑布流"),
+                                { onGalleryShownChange(!galleryActive) },
+                                group = ActionGroup.View,
+                                checked = galleryActive,
+                            )
+                        )
+                    }
+                    if (commands.feed && hasFeedEntry && onFeedShownChange != null) {
+                        add(
+                            SheetAction(
+                                Icons.Outlined.SwipeVertical,
+                                tr("信息流", "Feed", "フィード", "피드", "資訊流"),
+                                { onFeedShownChange(!feedShown) },
+                                group = ActionGroup.View,
+                                checked = feedShown,
+                            )
+                        )
+                    }
+                }
+                CompactDriveTools(
+                    state = state,
+                    viewMode = viewMode,
+                    tileSize = tileSize,
+                    onViewModeChange = onViewModeChange,
+                    onTileSizeChange = onTileSizeChange,
+                    moreActions = moreActions,
+                )
+            }
         }
     }
 }
@@ -522,95 +716,25 @@ internal fun DriveCompactSelectionBar(
     }
 }
 
-/**
- * 移动端添加菜单 FAB：菜单展开状态（UI element state）完全内聚于本叶子组件内部（遵循 Compose State Hoisting 最小公共祖先原则），
- * 展开/收起时不触发外层网盘列表重组。
- */
+/** 紧凑顶栏加号打开的新建面板：统一用全宽分段列表，避免锚定 FAB 时菜单宽度与按钮对不齐。 */
 @Composable
-internal fun DriveAddFabMenu(
-    acceptsNavigation: Boolean,
-    isSelectionMode: Boolean,
-    commands: DriveCommands,
-    placePrimaryAction: SheetAction?,
-    hasActiveInstantDraft: Boolean,
-    hasCollapsedAddLinkWork: Boolean,
-    mountAction: SheetAction?,
-    onPaste: () -> Unit,
-    onOpenAddLink: () -> Unit,
-    onNewFolder: () -> Unit,
-    onPickFiles: () -> Unit,
+internal fun DriveAddSheet(
+    actions: List<SheetAction>,
+    onDismiss: () -> Unit,
 ) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    BackHandler(enabled = acceptsNavigation && expanded) { expanded = false }
-
-    if (placePrimaryAction != null) {
-        PrimaryActionFab(placePrimaryAction)
-    } else if (!isSelectionMode && (commands.addLink || commands.create || commands.paste)) {
-        FloatingActionButtonMenu(
-            expanded = expanded,
-            modifier = Modifier.offset(x = 16.dp, y = 16.dp),
-            button = {
-                ToggleFloatingActionButton(
-                    checked = expanded,
-                    onCheckedChange = { expanded = it },
-                ) {
-                    val icon by remember { derivedStateOf { if (checkedProgress > 0.5f) Icons.Filled.Close else Icons.Filled.Add } }
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = if (expanded) tr("收起", "Collapse", "折りたたむ", "접기", "收合") else tr("快捷操作", "Quick actions", "クイック操作", "빠른 작업", "快速操作"),
-                        modifier = Modifier.animateIcon({ checkedProgress }),
-                    )
-                }
-            },
-        ) {
-            if (commands.paste) {
-                FloatingActionButtonMenuItem(
-                    onClick = {
-                        expanded = false
-                        onPaste()
-                    },
-                    icon = { Icon(Icons.Outlined.ContentPaste, contentDescription = null) },
-                    text = { Text(stringResource(Res.string.text_paste)) },
-                )
-            }
-            if (commands.addLink) {
-                FloatingActionButtonMenuItem(
-                    onClick = {
-                        expanded = false
-                        onOpenAddLink()
-                    },
-                    icon = { PendingBadge(shown = hasCollapsedAddLinkWork) { Icon(Icons.Outlined.Bolt, contentDescription = null) } },
-                    text = { Text(if (hasActiveInstantDraft) tr("继续添加链接", "Add more links", "リンクを追加する", "링크 계속 추가", "繼續新增連結") else tr("添加链接", "Add link", "リンクを追加", "링크 추가", "新增連結")) },
-                )
-            }
-            if (commands.create) {
-                FloatingActionButtonMenuItem(
-                    onClick = {
-                        expanded = false
-                        onNewFolder()
-                    },
-                    icon = { Icon(Icons.Outlined.CreateNewFolder, contentDescription = null) },
-                    text = { Text(stringResource(Res.string.text_new_folder)) },
-                )
-                mountAction?.let { action ->
-                    FloatingActionButtonMenuItem(
-                        onClick = {
-                            expanded = false
-                            action.onClick()
-                        },
-                        icon = { Icon(action.icon, contentDescription = null) },
-                        text = { Text(action.label) },
-                    )
-                }
-                FloatingActionButtonMenuItem(
-                    onClick = {
-                        expanded = false
-                        onPickFiles()
-                    },
-                    icon = { Icon(Icons.Outlined.UploadFile, contentDescription = null) },
-                    text = { Text(stringResource(Res.string.text_upload_files)) },
-                )
-            }
+    PikoSheet(
+        onDismissRequest = onDismiss,
+        skipPartiallyExpanded = false,
+        maxHeightFraction = 0.72f,
+    ) {
+        val sheet = this
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+            Text(
+                tr("新建", "New", "新規", "새로 만들기", "新增"),
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 8.dp),
+            )
+            DetailActions(layoutActions(actions), onAction = { sheet.hideThen(it) })
         }
     }
 }
@@ -654,11 +778,13 @@ internal fun DrivePaletteContribution(
         buildList {
             if (!state.isVirtualPlace && isWorkspaceBrowser) {
                 add(PaletteItem(tr("新建文件夹", "New folder", "新規フォルダー", "새 폴더", "新增資料夾"), Icons.Outlined.CreateNewFolder, tr("网盘", "Drive", "ドライブ", "드라이브", "雲端硬碟"), keywords = "new folder mkdir", run = onNewFolder))
+                add(PaletteItem(tr("上传文件", "Upload files", "ファイルをアップロード", "파일 업로드", "上傳檔案"), Icons.Outlined.UploadFile, tr("网盘", "Drive", "ドライブ", "드라이브", "雲端硬碟"), keywords = "upload", run = onPickFiles))
+                add(PaletteItem(tr("上传文件夹", "Upload folder", "フォルダーをアップロード", "폴더 업로드", "上傳資料夾"), Icons.Outlined.DriveFolderUpload, tr("网盘", "Drive", "ドライブ", "드라이브", "雲端硬碟"), keywords = "upload folder", run = onPickFolder))
+            }
+            if (isWorkspaceBrowser && !state.isLocalPlace && state.archiveView == null && state.importPreviewView == null && state.libraryView == null) {
                 mountAction?.let { action ->
                     add(PaletteItem(action.label, action.icon, tr("网盘", "Drive", "ドライブ", "드라이브", "雲端硬碟"), keywords = "mount local folder 挂载 本地 文件夹", run = action.onClick))
                 }
-                add(PaletteItem(tr("上传文件", "Upload files", "ファイルをアップロード", "파일 업로드", "上傳檔案"), Icons.Outlined.UploadFile, tr("网盘", "Drive", "ドライブ", "드라이브", "雲端硬碟"), keywords = "upload", run = onPickFiles))
-                add(PaletteItem(tr("上传文件夹", "Upload folder", "フォルダーをアップロード", "폴더 업로드", "上傳資料夾"), Icons.Outlined.DriveFolderUpload, tr("网盘", "Drive", "ドライブ", "드라이브", "雲端硬碟"), keywords = "upload folder", run = onPickFolder))
             }
             add(
                 PaletteItem(

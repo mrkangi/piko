@@ -17,6 +17,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
+import dev.piko.shared.state.TransferKind
 import dev.piko.shared.state.TransfersState
 import dev.piko.ui.components.*
 import dev.piko.ui.adaptive.isDesktopLayout
@@ -41,7 +42,13 @@ internal fun taskPageActions(
 }
 
 @Composable
-internal fun TaskPageHeader(state: TransfersState, selectedCount: Int, actions: List<SheetAction>) {
+internal fun TaskPageHeader(
+    state: TransfersState,
+    selectedCount: Int,
+    actions: List<SheetAction>,
+    selectedKind: TransferKind = state.filter,
+    onSelectKind: (TransferKind) -> Unit = state::changeFilter,
+) {
     Column(Modifier.fillMaxWidth()) {
         PikoTopBar(
             title = if (selectedCount > 0) tr("已选 $selectedCount 项", "${enCount(selectedCount, "item", "items")} selected", "$selectedCount 項目を選択中", "${selectedCount}개 선택됨", "已選 $selectedCount 項") else tr("任务", "Tasks", "タスク", "작업", "任務"),
@@ -58,6 +65,8 @@ internal fun TaskPageHeader(state: TransfersState, selectedCount: Int, actions: 
         TaskKindFilter(
             state = state,
             compact = true,
+            selectedKind = selectedKind,
+            onSelectKind = onSelectKind,
             modifier = Modifier.fillMaxWidth(),
         )
     }

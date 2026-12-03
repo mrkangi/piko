@@ -217,6 +217,11 @@ fun TransfersScreen(
 
     var confirmingDeleteKeys by remember { mutableStateOf<Set<String>?>(null) }
     var confirmingClearCompleted by remember { mutableStateOf(false) }
+    val tabs = TransferKind.entries
+    val selectedKind = state.filter
+    val selectKind: (TransferKind) -> Unit = { kind ->
+        if (state.filter != kind) state.changeFilter(kind)
+    }
 
     val density = LocalDensity.current
     var taskContentWidth by remember { mutableIntStateOf(0) }
@@ -342,14 +347,15 @@ fun TransfersScreen(
         if (scrollToTopRequests != initialScrollRequests) gridStates.getValue(state.filter).animateScrollToItem(0)
     }
 
-    val pagerState = rememberPagerState(initialPage = kinds.indexOf(state.filter)) { kinds.size }
+    val pagerState = rememberPagerState(initialPage = tabs.indexOf(selectedKind).coerceAtLeast(0)) { tabs.size }
     LaunchedEffect(state, pagerState) {
         snapshotFlow { pagerState.settledPage }.collect { page ->
-            if (kinds[page] != state.filter) state.changeFilter(kinds[page])
+            val kind = tabs.getOrNull(page) ?: return@collect
+            if (state.filter != kind) state.changeFilter(kind)
         }
     }
     LaunchedEffect(state, state.filter) {
-        val page = kinds.indexOf(state.filter)
+        val page = tabs.indexOf(selectedKind).coerceAtLeast(0)
         if (pagerState.targetPage != page) pagerState.animateScrollToPage(page)
     }
 
@@ -376,14 +382,38 @@ fun TransfersScreen(
         resumeCount = bulkSelected.count(state::isResumable),
         onRequestClearCompleted = { confirmingClearCompleted = true },
     )
+    val headerSelectedCount = bulkSelected.size
 
     val inlineIslandFilter = with(density) { taskContentWidth.toDp() } >= 820.dp
     PikoScaffold(
         modifier = modifier.fillMaxSize().onPreviewKeyEvent(detailState::handleKey),
-        topBar = { TaskPageHeader(state, bulkSelected.size, headerActions) },
+        topBar = {
+            TaskPageHeader(
+                state = state,
+                selectedCount = headerSelectedCount,
+                actions = headerActions,
+                selectedKind = selectedKind,
+                onSelectKind = selectKind,
+            )
+        },
         island = IslandPage(
-            header = { TaskIslandHeader(state, bulkSelected.size, headerActions, inlineFilter = inlineIslandFilter) },
-            belowHeader = if (!inlineIslandFilter) ({ TaskIslandSubHeader(state) }) else null,
+            header = {
+                TaskIslandHeader(
+                    state = state,
+                    selectedCount = headerSelectedCount,
+                    actions = headerActions,
+                    inlineFilter = inlineIslandFilter,
+                    selectedKind = selectedKind,
+                    onSelectKind = selectKind,
+                )
+            },
+            belowHeader = if (!inlineIslandFilter) ({
+                TaskIslandSubHeader(
+                    state = state,
+                    selectedKind = selectedKind,
+                    onSelectKind = selectKind,
+                )
+            }) else null,
         ),
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
@@ -416,7 +446,7 @@ fun TransfersScreen(
                                 TransfersPhase.CONTENT -> HorizontalPager(
                                     state = pagerState,
                                     userScrollEnabled = LocalPointerSource.current.isTouchLike,
-                                    key = { kinds[it] },
+                                    key = { tabs[it].name },
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .pageFocusTarget(listFocus)
@@ -434,7 +464,7 @@ fun TransfersScreen(
                                             true
                                         },
                                 ) { page ->
-                                    val kind = kinds[page]
+                                    val kind = tabs[page]
                                     val sections = if (kind == state.filter) currentSections else state.sectionsOf(kind)
                                     TransfersList(
                                         state = state,

@@ -5,6 +5,11 @@ import dev.piko.data.auth.PikoUserPreferences
 import dev.piko.shared.data.PikoClientProvider
 import dev.piko.shared.log.PikoLog
 import dev.piko.shared.data.LeasedFile
+import dev.piko.shared.data.JellyfinLocation
+import dev.piko.shared.jellyfin.JellyfinPlayback
+import dev.piko.shared.jellyfin.JellyfinRepository
+import dev.piko.shared.plex.PlexPlayback
+import dev.piko.shared.plex.PlexRepository
 import dev.piko.shared.data.VaultEntry
 import dev.piko.shared.log.logFailure
 import dev.piko.shared.log.logFile
@@ -83,6 +88,34 @@ data class PlayableMediaInfo(
  * medias 里既有还在转的（video 为空），也有转完却没给链接的。
  */
 fun PlayableMediaInfo.bestTranscodeName(): String? = availableVariants.transcodeNameAtMost(Int.MAX_VALUE)
+
+/**
+ * 播放器清晰度菜单里的档位。按官方客户端的规则只列服务端标记可见、已经转好且有直链的档，
+ * 再按画面高度从高到低排；没有可切换的转码时返回空，本地副本、SMB 与 LAN 等挂载来源都不会出现入口。
+ *
+ * 原画始终排第一项。转码档按名称去重：同名档在服务端可能是不同编码或不同码率，
+ * 当前播放接口按名称选档，列两个同名项只会让选择结果不可预期。
+ */
+fun PlayableMediaInfo.playbackQualityOptions(): List<String> {
+    if (kind != PlayableMediaKind.Video) return emptyList()
+    val transcodes = availableVariants
+        .asSequence()
+        .filter { !it.isOrigin && it.isVisible && it.video != null && it.link.url.isNotBlank() }
+        .sortedByDescending { it.video?.height ?: 0 }
+        .mapNotNull { it.mediaName.ifBlank { it.resolutionName }.takeIf(String::isNotBlank) }
+        .distinct()
+        .toList()
+    return if (transcodes.isEmpty()) emptyList() else listOf(ORIGINAL_QUALITY) + transcodes
+}
+
+/** 清晰度档位的画面高度，用于记住用户选过的档并沿用到下一集；找不到返回 null。 */
+fun PlayableMediaInfo.playbackQualityHeight(quality: String): Int? = availableVariants
+    .firstOrNull {
+        !it.isOrigin && it.isVisible && it.video != null && it.link.url.isNotBlank() &&
+            (it.mediaName == quality || it.resolutionName == quality)
+    }
+    ?.video
+    ?.height
 
 /** 眼下放的这一档的名字，原画为 null。与 [PlayableMediaInfo.availableVariants] 里的名字对得上，界面据此标出当前档。 */
 val PlayableMediaInfo.transcodeName: String?
@@ -180,8 +213,23 @@ class PikoMediaRepository(
      */
     var leaseFolder: (suspend (PikPakClient) -> String)? = null
     var localMounts: dev.piko.shared.data.LocalMounts? = null
+    var lanShares: dev.piko.shared.lan.LanShareRepository? = null
+    var jellyfin: JellyfinRepository? = null
+    var plex: PlexRepository? = null
     var metadataSink: dev.piko.shared.data.DriveMetadataSink? = null
-    suspend fun localPath(fileId: String, subtitle: Boolean = false): String? = localMounts?.resolve(fileId, subtitle)
+
+    /**
+     * 直连 HTTP 地址的读取通道，由 JVM 平台注入（见 installHttpStreamSource）。
+     * 用系统 HTTP 栈替代播放器内置的 FFmpeg 栈：后者 TCP 接收缓冲很小，跨公网时单流吞吐常被压到几 Mbps。
+     */
+    var httpStreamSourceFactory: (suspend (url: String, sizeBytes: Long) -> ProxyByteSource?)? = null
+
+    suspend fun localPath(fileId: String, subtitle: Boolean = false): String? {
+        if (dev.piko.shared.data.LanLocation.isLan(fileId)) {
+            return if (subtitle) lanShares?.streamUrl(fileId) else null
+        }
+        return localMounts?.resolve(fileId, subtitle)
+    }
 
     /** 下载调度器提供；原画播放与完整下载共用缓存，转码片段仍用 ClipCache。 */
     var fileCachePool: PikoFileCachePool? = null
@@ -215,11 +263,140 @@ class PikoMediaRepository(
     suspend fun prepareMedia(fileId: String, preferredResolution: String? = null): Result<PlayableMediaInfo> =
         withContext(Dispatchers.Default) {
             runSuspendCatching {
+                lanShares?.let { shares ->
+                    dev.piko.shared.data.LanLocation.of(fileId)?.let { location ->
+                        return@runSuspendCatching lanPlayableInfo(shares, location)
+                    }
+                }
+                jellyfinPlayableInfo(fileId)?.let { return@runSuspendCatching it }
+                plexPlayableInfo(fileId)?.let { return@runSuspendCatching it }
+                smbPlayableInfo(fileId)?.let { return@runSuspendCatching it }
                 val detail = detailOf(client, fileId)
                 val resolved = detail.resolveVariant(preferenceFor(preferredResolution))
                 playableMediaInfo(detail, resolved, fileId)
             }
         }
+
+    private suspend fun lanPlayableInfo(
+        shares: dev.piko.shared.lan.LanShareRepository,
+        location: dev.piko.shared.data.LanLocation,
+    ): PlayableMediaInfo {
+        val file = shares.probe(location)
+            ?: throw dev.piko.shared.lan.LanShareException(
+                tr("局域网主机未返回文件信息", "The LAN host did not return file information", "LAN ホストがファイル情報を返しませんでした", "LAN 호스트가 파일 정보를 반환하지 않았습니다", "區域網路主機未傳回檔案資訊"),
+            )
+        val url = shares.streamUrl(location)
+            ?: throw dev.piko.shared.lan.LanShareException(
+                tr("局域网主机已离线", "The LAN host is offline", "LAN ホストがオフラインです", "LAN 호스트가 오프라인입니다", "區域網路主機已離線"),
+            )
+        return PlayableMediaInfo(
+            fileId = file.id,
+            name = file.name,
+            gcid = "",
+            currentUrl = url,
+            durationSeconds = file.params["duration"]?.toDoubleOrNull()?.toLong() ?: 0L,
+            currentResolution = "",
+            availableVariants = emptyList(),
+            sizeBytes = file.sizeBytes,
+            kind = mediaKindOf(file.name),
+            width = file.params["width"]?.toIntOrNull() ?: 0,
+            height = file.params["height"]?.toIntOrNull() ?: 0,
+            isOrigin = true,
+        )
+    }
+
+    private suspend fun smbPlayableInfo(fileId: String): PlayableMediaInfo? {
+        val mounts = localMounts ?: return null
+        val url = mounts.streamUrl(fileId) ?: return null
+        val file = mounts.probe(fileId)
+        val name = file?.name ?: fileId.substringAfterLast('/').ifBlank { "SMB" }
+        return PlayableMediaInfo(
+            fileId = fileId,
+            name = name,
+            gcid = "",
+            currentUrl = url,
+            durationSeconds = file?.params?.get("duration")?.toDoubleOrNull()?.toLong() ?: 0L,
+            currentResolution = "",
+            availableVariants = emptyList(),
+            sizeBytes = file?.sizeBytes ?: 0L,
+            kind = mediaKindOf(name),
+            width = file?.params?.get("width")?.toIntOrNull() ?: 0,
+            height = file?.params?.get("height")?.toIntOrNull() ?: 0,
+            isOrigin = true,
+        )
+    }
+
+    private suspend fun jellyfinPlayableInfo(fileId: String): PlayableMediaInfo? {
+        if (!JellyfinLocation.isJellyfin(fileId)) return null
+        val repo = jellyfin ?: return null
+        return repo.playback(fileId).toPlayableInfo(fileId)
+    }
+
+    private suspend fun plexPlayableInfo(fileId: String): PlayableMediaInfo? {
+        if (!dev.piko.shared.data.PlexLocation.isPlex(fileId)) return null
+        val repo = plex ?: return null
+        return repo.playback(fileId).toPlayableInfo(fileId)
+    }
+
+    /**
+     * Jellyfin 原始文件经本机代理、用系统 HTTP 栈读取。播放器内置的 FFmpeg HTTP 接收缓冲偏小，
+     * 跨公网 RTT 一高就卡在几 Mbps；浏览器与 Findroid 快，走的正是系统栈。
+     * 拿不到长度或登记失败时返回 null，播放端退回直链。
+     */
+    private suspend fun httpMediaServerStream(info: PlayableMediaInfo): ProxyStream? {
+        if (info.kind != PlayableMediaKind.Video) return null
+        return httpMediaServerStream(info.currentUrl, info.sizeBytes, info.name)
+    }
+
+    /**
+     * 把直连 HTTP 媒体接到本机代理。信息流的 Jellyfin/Plex 片段也走这里：
+     * 非交错 MP4 的音轨数据常排在视频之后，播放器会在两条相距很远的 Range 之间来回切，
+     * 不经过代理时每条 Range 都可能新建/关闭一次 TCP；`HttpStreamByteSource` 的保留窗口
+     * 与同轨接管正是为这种文件准备的。
+     */
+    private suspend fun httpMediaServerStream(
+        url: String,
+        sizeBytes: Long,
+        name: String,
+        role: StreamRole = StreamRole.FOREGROUND,
+    ): ProxyStream? {
+        val factory = httpStreamSourceFactory ?: return null
+        val source = factory(url, sizeBytes) ?: return null
+        return registerProxy(source, fileName = name, role = role)
+    }
+
+    private fun JellyfinPlayback.toPlayableInfo(fileId: String) = PlayableMediaInfo(
+        fileId = fileId,
+        name = name.ifBlank { tr("Jellyfin 媒体", "Jellyfin media", "Jellyfin メディア", "Jellyfin 미디어", "Jellyfin 媒體") },
+        gcid = "",
+        currentUrl = url,
+        durationSeconds = durationSeconds,
+        currentResolution = "",
+        availableVariants = emptyList(),
+        sizeBytes = sizeBytes,
+        kind = when {
+            mimeType.startsWith("image/") -> PlayableMediaKind.Image
+            else -> PlayableMediaKind.Video
+        },
+        width = width,
+        height = height,
+        isOrigin = true,
+    )
+
+    private fun PlexPlayback.toPlayableInfo(fileId: String) = PlayableMediaInfo(
+        fileId = fileId,
+        name = name.ifBlank { tr("Plex 媒体", "Plex media", "Plex メディア", "Plex 미디어", "Plex 媒體") },
+        gcid = "",
+        currentUrl = url,
+        durationSeconds = durationSeconds,
+        currentResolution = "",
+        availableVariants = emptyList(),
+        sizeBytes = sizeBytes,
+        kind = if (mimeType.startsWith("image/")) PlayableMediaKind.Image else PlayableMediaKind.Video,
+        width = width,
+        height = height,
+        isOrigin = true,
+    )
 
     /**
      * 获取文件的下载直链（含归档条目或压缩包内条目的按需借出直链）。
@@ -227,6 +404,14 @@ class PikoMediaRepository(
     suspend fun fetchDownloadUrl(fileId: String): Result<String> =
         withContext(Dispatchers.Default) {
             runSuspendCatching {
+                localMounts?.streamUrl(fileId)?.let { return@runSuspendCatching it }
+                lanShares?.streamUrl(fileId)?.let { return@runSuspendCatching it }
+                if (JellyfinLocation.isJellyfin(fileId)) {
+                    return@runSuspendCatching requireNotNull(jellyfin).playback(fileId).url
+                }
+                if (dev.piko.shared.data.PlexLocation.isPlex(fileId)) {
+                    return@runSuspendCatching requireNotNull(plex).playback(fileId).url
+                }
                 val detail = detailOf(client, fileId)
                 detail.downloadUrl?.takeIf { it.isNotBlank() } ?: error(tr("未获取到下载链接", "Download link unavailable", "ダウンロードリンクを取得できません", "다운로드 링크를 가져올 수 없습니다", "無法取得下載連結"))
             }
@@ -250,6 +435,21 @@ class PikoMediaRepository(
         withContext(Dispatchers.Default) {
             runSuspendCatching {
                 val client = client
+                lanShares?.let { shares ->
+                    dev.piko.shared.data.LanLocation.of(fileId)?.let { location ->
+                        val info = lanPlayableInfo(shares, location)
+                        return@runSuspendCatching PreparedPlayback(info, null)
+                    }
+                }
+                jellyfinPlayableInfo(fileId)?.let { info ->
+                    return@runSuspendCatching PreparedPlayback(info, httpMediaServerStream(info))
+                }
+                plexPlayableInfo(fileId)?.let { info ->
+                    return@runSuspendCatching PreparedPlayback(info, httpMediaServerStream(info))
+                }
+                smbPlayableInfo(fileId)?.let { info ->
+                    return@runSuspendCatching PreparedPlayback(info, null)
+                }
                 // 本机下了一部分的原画不费流量，照样先用，画质上限是为了省流量
                 if (preferredResolution.isNullOrBlank() || preferredResolution == ORIGINAL_QUALITY) {
                     partialSource(client, fileId)?.let { (task, source) ->
@@ -298,10 +498,61 @@ class PikoMediaRepository(
         withContext(Dispatchers.Default) {
             runSuspendCatching {
                 val client = client
+                lanShares?.let { shares ->
+                    dev.piko.shared.data.LanLocation.of(fileId)?.let { location ->
+                        val file = shares.probe(location)
+                        val durationMs = file?.params?.get("duration")?.toDoubleOrNull()?.let { (it * 1000).toLong() }
+                        val size = file?.sizeBytes ?: 0L
+                        val bytesPerMs = if (durationMs != null && durationMs > 0) size.toDouble() / durationMs else 0.0
+                        return@runSuspendCatching PreparedClip(
+                            null,
+                            fallbackUrl = shares.streamUrl(location),
+                            sliced = false,
+                            clipStartMs = startMs,
+                            bytesPerMs = bytesPerMs,
+                        )
+                    }
+                }
+                val mounts = localMounts
+                mounts?.streamUrl(fileId)?.let { url ->
+                    val file = mounts.probe(fileId)
+                    val durationMs = file?.params?.get("duration")?.toDoubleOrNull()?.let { (it * 1000).toLong() }
+                    val bytesPerMs = if (durationMs != null && durationMs > 0) {
+                        file.sizeBytes.toDouble() / durationMs
+                    } else {
+                        0.0
+                    }
+                    return@runSuspendCatching PreparedClip(
+                        stream = null,
+                        fallbackUrl = url,
+                        sliced = false,
+                        clipStartMs = startMs,
+                        bytesPerMs = bytesPerMs,
+                    )
+                }
                 if (dev.piko.shared.data.LocalLocation.isLocal(fileId)) {
                     val path = requireNotNull(localPath(fileId)) { "本机文件夹不可访问" }
                     return@runSuspendCatching PreparedClip(null, path, false, startMs, 0.0,
                         maxWindowMs = dev.piko.shared.state.localClipMaxWindowMs(startMs, videoDurationMs), localPath = path)
+                }
+                if (JellyfinLocation.isJellyfin(fileId)) {
+                    val playback = requireNotNull(jellyfin).playback(fileId)
+                    val durationMs = playback.durationSeconds * 1000L
+                    val bytesPerMs = if (durationMs > 0) playback.sizeBytes.toDouble() / durationMs else 0.0
+                    // HLS 是多段播放列表，不能当成单个可 Range 的文件走 HTTP 代理
+                    val stream = if (playback.isHls) null else {
+                        httpMediaServerStream(playback.url, playback.sizeBytes, playback.name, role)
+                    }
+                    return@runSuspendCatching PreparedClip(stream, playback.url, false, startMs, bytesPerMs,
+                        maxWindowMs = dev.piko.shared.state.localClipMaxWindowMs(startMs, videoDurationMs))
+                }
+                if (dev.piko.shared.data.PlexLocation.isPlex(fileId)) {
+                    val playback = requireNotNull(plex).playback(fileId)
+                    val durationMs = playback.durationSeconds * 1000L
+                    val bytesPerMs = if (durationMs > 0) playback.sizeBytes.toDouble() / durationMs else 0.0
+                    val stream = httpMediaServerStream(playback.url, playback.sizeBytes, playback.name, role)
+                    return@runSuspendCatching PreparedClip(stream, playback.url, false, startMs, bytesPerMs,
+                        maxWindowMs = dev.piko.shared.state.localClipMaxWindowMs(startMs, videoDurationMs))
                 }
                 val key = clipKey(client.account, fileId, startMs)
                 val leased = LeasedFile.isLeased(fileId)
@@ -396,9 +647,26 @@ class PikoMediaRepository(
     suspend fun clipProbe(fileId: String): ClipProbe =
         withContext(Dispatchers.Default) {
             runSuspendCatching {
+                lanShares?.let { shares ->
+                    dev.piko.shared.data.LanLocation.of(fileId)?.let { location ->
+                        val file = shares.probe(location)
+                        return@runSuspendCatching ClipProbe(
+                            hasTranscode = false,
+                            durationMs = file?.params?.get("duration")?.toDoubleOrNull()?.let { (it * 1000).toLong() },
+                        )
+                    }
+                }
                 if (dev.piko.shared.data.LocalLocation.isLocal(fileId)) {
                     val file = localMounts?.probe(fileId)
                     return@runSuspendCatching ClipProbe(false, file?.params?.get("duration")?.toDoubleOrNull()?.let { (it * 1000).toLong() })
+                }
+                if (JellyfinLocation.isJellyfin(fileId)) {
+                    val playback = requireNotNull(jellyfin).playback(fileId)
+                    return@runSuspendCatching ClipProbe(false, playback.durationSeconds * 1000L)
+                }
+                if (dev.piko.shared.data.PlexLocation.isPlex(fileId)) {
+                    val playback = requireNotNull(plex).playback(fileId)
+                    return@runSuspendCatching ClipProbe(false, playback.durationSeconds * 1000L)
                 }
                 val owner = client
                 val detail = detailOf(owner, fileId)
@@ -424,7 +692,11 @@ class PikoMediaRepository(
      * 读这份详情建 handle 时要带 leased，直链过期后重建出的对象才会同样删掉。
      */
     private suspend fun detailOf(client: PikPakClient, fileId: String): FileDetail {
-        require(!dev.piko.shared.data.LocalLocation.isLocal(fileId)) { "本地文件不支持云端操作" }
+        require(
+            !dev.piko.shared.data.LocalLocation.isLocal(fileId) &&
+                !JellyfinLocation.isJellyfin(fileId) &&
+                !dev.piko.shared.data.PlexLocation.isPlex(fileId),
+        ) { "虚拟文件不支持云端操作" }
         val observer = metadataSink?.capture(client)
         val leased = LeasedFile.resolvedFileOf(fileId)
         val detail = if (leased == null) {
@@ -620,9 +892,25 @@ class PikoMediaRepository(
      * 把播放进度上报到 PikPak 的播放历史。同步关闭时不做事；失败不抛，上报是附带的，不能打断播放。
      * 服务端会悄悄丢掉同一文件间隔太短的上报（实测 1.5 秒丢、6 秒收），节流由调用方负责。
      */
-    suspend fun reportPlay(fileId: String, positionMillis: Long, durationMillis: Long) {
+    suspend fun reportPlay(fileId: String, positionMillis: Long, durationMillis: Long, stopped: Boolean = false) {
+        if (JellyfinLocation.isJellyfin(fileId)) {
+            if (fileId.isBlank() || positionMillis <= 0L || durationMillis <= 0L) return
+            withContext(Dispatchers.Default) {
+                runSuspendCatching { jellyfin?.reportPlayback(fileId, positionMillis, durationMillis, stopped) }
+                    .logFailure(TAG, "上报 Jellyfin 播放进度失败：${logFile(fileId, "")}")
+            }
+            return
+        }
+        if (dev.piko.shared.data.PlexLocation.isPlex(fileId)) {
+            if (fileId.isBlank() || positionMillis <= 0L || durationMillis <= 0L) return
+            withContext(Dispatchers.Default) {
+                runSuspendCatching { plex?.reportPlayback(fileId, positionMillis, durationMillis, stopped) }
+                    .logFailure(TAG, "上报 Plex 播放进度失败：${logFile(fileId, "")}")
+            }
+            return
+        }
         // 归档条目与压缩包里的文件在网盘里没有常驻的文件，播放历史记不上；续播位置照样记在本机
-        if (dev.piko.shared.data.LocalLocation.isLocal(fileId) || fileId.isBlank() || LeasedFile.isLeased(fileId) || positionMillis <= 0L || durationMillis <= 0L) return
+        if (dev.piko.shared.data.VirtualLocation.isVirtual(fileId) || fileId.isBlank() || LeasedFile.isLeased(fileId) || positionMillis <= 0L || durationMillis <= 0L) return
         withContext(Dispatchers.Default) {
             runSuspendCatching {
                 if (isPlayHistorySynced()) client.reportPlay(fileId, positionMillis / 1000, durationMillis / 1000)
@@ -635,7 +923,19 @@ class PikoMediaRepository(
      * 服务端不能按文件查，只看第一页（最近播放的 100 条）：从历史里点进来的一定在里面，更早的就算了。
      */
     suspend fun cloudPlaybackPosition(fileId: String): Long? {
-        if (dev.piko.shared.data.LocalLocation.isLocal(fileId) || fileId.isBlank() || LeasedFile.isLeased(fileId)) return null
+        if (JellyfinLocation.isJellyfin(fileId)) {
+            val repo = jellyfin ?: return null
+            return withContext(Dispatchers.Default) {
+                runSuspendCatching { repo.resumePosition(fileId) }.getOrNull()
+            }
+        }
+        if (dev.piko.shared.data.PlexLocation.isPlex(fileId)) {
+            val repo = plex ?: return null
+            return withContext(Dispatchers.Default) {
+                runSuspendCatching { repo.resumePosition(fileId) }.getOrNull()
+            }
+        }
+        if (dev.piko.shared.data.VirtualLocation.isVirtual(fileId) || fileId.isBlank() || LeasedFile.isLeased(fileId)) return null
         // 读偏好也包在里面：这只是续播的参考，任何一步失败都不该挡住开播
         return withContext(Dispatchers.Default) {
             runSuspendCatching {
@@ -689,18 +989,33 @@ class PikoMediaRepository(
      * PikoFileCachePool.discard 放手：片段截取中断后再来，已读的部分不必重下。
      *
      * [mediaId] 不为 null 时读那一档转码（MPEG-TS），同样经下载暂存，与原画的暂存分开；返回的来源长度是转码流的长度。
+     * 拖动预览以 [StreamRole.BACKGROUND] 和较小的 [readAheadLimit] 打开，避免随机定位把主播放器的前台读挤慢。
      */
-    suspend fun openRandomAccess(fileId: String, retainedBy: String? = null, mediaId: String? = null): Result<RandomAccessMediaSource> =
+    suspend fun openRandomAccess(
+        fileId: String,
+        retainedBy: String? = null,
+        mediaId: String? = null,
+        role: StreamRole = StreamRole.FOREGROUND,
+        readAheadLimit: Long? = null,
+    ): Result<RandomAccessMediaSource> =
         withContext(Dispatchers.Default) {
             runSuspendCatching {
                 val client = client
-                if (mediaId != null) return@runSuspendCatching ReaderRandomAccessSource(transcodeSource(client, fileId, mediaId, retainedBy))
-                partialSource(client, fileId, retainedBy)?.let { return@runSuspendCatching ReaderRandomAccessSource(it.second) }
+                if (mediaId != null) {
+                    return@runSuspendCatching ReaderRandomAccessSource(
+                        transcodeSource(client, fileId, mediaId, retainedBy),
+                        role,
+                        readAheadLimit,
+                    )
+                }
+                partialSource(client, fileId, retainedBy)?.let {
+                    return@runSuspendCatching ReaderRandomAccessSource(it.second, role, readAheadLimit)
+                }
                 val detail = detailOf(client, fileId)
                 val resolved = detail.resolveVariant(VariantPreference.Original)
                 val source = openByteSource(client, detail, resolved, leased = LeasedFile.isLeased(fileId), retainedBy = retainedBy)
                     ?: error(tr("文件缺少内容哈希，无法读取", "File is missing content hash and cannot be read", "ファイルにハッシュ情報がないため読み込めません", "파일에 콘텐츠 해시가 없어 읽을 수 없습니다", "檔案缺少內容雜湊值，無法讀取"))
-                ReaderRandomAccessSource(source)
+                ReaderRandomAccessSource(source, role, readAheadLimit)
             }
         }
 

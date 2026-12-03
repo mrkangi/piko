@@ -1,19 +1,25 @@
 package dev.piko
 
 import android.app.Application
+import android.app.Activity
 import android.os.Build
+import android.os.Bundle
 import android.util.Log
+import androidx.fragment.app.FragmentActivity
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import dev.piko.data.auth.AndroidPikoSessionStore
+import dev.piko.data.auth.AndroidAppLock
 import dev.piko.data.auth.SessionManager
 import dev.piko.data.repository.DriveRepository
 import dev.piko.download.AndroidPikoDownloadStorage
 import dev.piko.download.AndroidPikoSegmentDownloader
 import dev.piko.download.WorkResultNotifier
+import dev.piko.platform.AndroidLanShareHost
+import dev.piko.platform.AndroidLanShareService
 import dev.piko.platform.AndroidPikoPlatform
 import dev.piko.platform.followSystemAnimatorScale
 import dev.piko.shared.data.FilePikoCacheStore
@@ -23,6 +29,11 @@ import dev.piko.shared.sync.JvmSyncCipher
 import dev.piko.shared.scrape.MetaTubeService
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import dev.piko.shared.jellyfin.JellyfinSettings
+import dev.piko.shared.jellyfin.createAndroidJellyfinRepository
+import dev.piko.shared.plex.PlexSettings
+import dev.piko.shared.plex.createPlexRepository
+import dev.piko.shared.plex.ZxingPlexQrEncoder
 import dev.piko.shared.data.InstantMagnetRepository
 import dev.piko.shared.data.PikoClientManager
 import java.io.File
@@ -30,13 +41,19 @@ import dev.piko.shared.download.PikoDownloadCoordinator
 import dev.piko.shared.i18n.PikoLocale
 import dev.piko.shared.log.LogLevel
 import dev.piko.shared.log.PikoLog
+import dev.piko.shared.lan.LanShareRepository
+import dev.piko.shared.lan.UdpLanDiscovery
 import dev.piko.shared.media.FileClipCache
 import dev.piko.shared.media.PikoMediaRepository
+import dev.piko.shared.media.proxy.installHttpStreamSource
+import dev.piko.shared.smb.SmbFileAccess
+import dev.piko.shared.webdav.WebDavFileAccess
 import dev.piko.shared.memory.MemoryPolicy
 import dev.piko.shared.memory.MemoryTrim
 import dev.piko.shared.memory.PikoMemoryGovernor
 import dev.piko.shared.memory.cacheBudget
 import dev.piko.shared.net.PikoProxySelector
+import dev.piko.shared.state.launchOnAccountLeave
 import dev.piko.shared.state.InstantSession
 import dev.piko.shared.upload.PikoUploadCoordinator
 import dev.piko.ui.PikoServices
@@ -50,6 +67,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -67,6 +86,10 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
         private set
 
     lateinit var platform: AndroidPikoPlatform
+        private set
+
+    /** Android 本机的应用锁与多任务遮罩，不参与桌面端与设置同步。 */
+    internal lateinit var appLock: AndroidAppLock
         private set
 
     // 以下几项是 services 的别名：播放器与下载服务还在 app 模块里，经这里取用
@@ -88,6 +111,9 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
     private val imageMemoryCacheMaxBytes: Long by lazy {
         (Runtime.getRuntime().maxMemory() / 10L).coerceAtMost(32L * 1024 * 1024)
     }
+
+    @Volatile
+    private var currentActivity: FragmentActivity? = null
 
     @Volatile
     private var initializedImageLoader: ImageLoader? = null
@@ -132,6 +158,24 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
         super.onCreate()
         instance = this
         installLog()
+        registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityResumed(activity: Activity) {
+                if (activity is FragmentActivity) currentActivity = activity
+            }
+
+            override fun onActivityPaused(activity: Activity) {
+                if (activity === currentActivity) currentActivity = null
+            }
+
+            override fun onActivityDestroyed(activity: Activity) {
+                if (activity === currentActivity) currentActivity = null
+            }
+
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+        })
 
         sessionManager = SessionManager(this)
         // 先于进程级服务与系统通知渠道初始化语言绑定，确保无 Activity 唤起或冷启动时通知渠道按用户语言注册
@@ -139,8 +183,9 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
         PikoLocale.bindSystemLocale(systemLocale.toLanguageTag())
         PikoLocale.apply(runBlocking { sessionManager.appLanguageFlow.first() })
         installProxy()
+        val sessionStore = AndroidPikoSessionStore(this)
         val clientManager = PikoClientManager(
-            sessionStore = AndroidPikoSessionStore(this),
+            sessionStore = sessionStore,
             scope = appScope,
             transportMemoryBudgetBytes = baseTransportBudgetBytes,
         )
@@ -149,9 +194,31 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
             sessionManager,
             clipCache = FileClipCache(File(cacheDir, "piko/clip-cache")),
         )
+        mediaRepository.installHttpStreamSource()
         val cacheStore = FilePikoCacheStore(
             File(cacheDir, "piko").path,
             jsonCodec = Json { ignoreUnknownKeys = true }.streamingCodec(),
+        )
+        val pikoDeviceName = "${Build.MODEL} · Android · Piko ${BuildConfig.VERSION_NAME}"
+        val clientDeviceId = runBlocking { sessionManager.loadOrCreateClientDeviceId() }
+        val jellyfin = createAndroidJellyfinRepository(
+            context = this,
+            settings = JellyfinSettings(sessionManager, appScope),
+            secrets = sessionStore,
+            scope = appScope,
+            clientVersion = BuildConfig.VERSION_NAME,
+            deviceName = pikoDeviceName,
+            deviceId = clientDeviceId,
+        )
+        val plex = createPlexRepository(
+            http = HttpClient(OkHttp),
+            settings = PlexSettings(sessionManager, appScope),
+            secrets = sessionStore,
+            scope = appScope,
+            clientVersion = BuildConfig.VERSION_NAME,
+            deviceName = pikoDeviceName,
+            deviceId = clientDeviceId,
+            platform = "Android",
         )
         services = PikoServices(
             platformPreferences = sessionManager,
@@ -168,6 +235,16 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
             ),
             uploadSources = AndroidPikoUploadSources(this),
             localFileAccess = { changed -> dev.piko.platform.AndroidLocalFileAccess(this, appScope, changed) },
+            smbFileAccess = SmbFileAccess { mount ->
+                sessionStore.loadLocalMountPassword(mount.account, mount.mountId)
+            },
+            webDavFileAccess = WebDavFileAccess({ HttpClient(OkHttp) }) { mount ->
+                sessionStore.loadLocalMountPassword(mount.account, mount.mountId)
+            },
+            localMountSecrets = sessionStore,
+            jellyfin = jellyfin,
+            plex = plex,
+            plexQrEncoder = ZxingPlexQrEncoder,
             cacheStore = cacheStore,
             treeDatabaseFactory = dev.piko.shared.data.AndroidPikoTreeDatabaseFactory(File(cacheDir, "piko/trees")),
             syncCipher = JvmSyncCipher(),
@@ -183,7 +260,32 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
                     }
                 }
             },
+            deviceName = pikoDeviceName,
+            platformName = "android",
+            lanSharesFactory = { settings, scope ->
+                LanShareRepository(
+                    http = HttpClient(OkHttp),
+                    settings = settings,
+                    scope = scope,
+                    clientDeviceId = { sessionManager.loadOrCreateClientDeviceId() },
+                    clientName = { pikoDeviceName },
+                    clientPlatform = "android",
+                )
+            },
+            lanShareHostFactory = { repository, hostPreferences, settings, name ->
+                AndroidLanShareHost(this, repository, hostPreferences, settings, name, "android", appScope)
+            },
+            lanDiscovery = UdpLanDiscovery(),
         )
+        // 独立播放窗口不在主界面之下，换号或退出登录时要一起关掉：它们放的是上一个账号的文件
+        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launchOnAccountLeave(clientManager) {
+            MultiWindowPlayerCoordinator.closeAll()
+        }
+        appScope.launch {
+            services.lanShareSettings.flow.map { it.enabled }.distinctUntilChanged().collect { enabled ->
+                if (enabled) AndroidLanShareService.start(this@PikoApplication) else AndroidLanShareService.stop(this@PikoApplication)
+            }
+        }
         appScope.launch {
             PikoMemoryGovernor.Shared.policy.collect(::applyMemoryPolicy)
         }
@@ -196,7 +298,8 @@ class PikoApplication : Application(), SingletonImageLoader.Factory {
         }
         val motionScale = PikoMotionScale().apply { followSystemAnimatorScale(this@PikoApplication) }
         appScope.launch { sessionManager.reduceMotionFlow.collect { motionScale.appReduced = it } }
-        platform = AndroidPikoPlatform(this, { appUpdater }, motionScale)
+        appLock = AndroidAppLock(this, sessionManager, { currentActivity }, appScope)
+        platform = AndroidPikoPlatform(this, { appUpdater }, motionScale, appLock, sessionManager, appScope)
         val notifier = WorkResultNotifier(this, services, appScope).also { it.start() }
         appScope.launch {
             sessionManager.appLanguageFlow.collect { lang ->

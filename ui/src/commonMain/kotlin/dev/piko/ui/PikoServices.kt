@@ -18,12 +18,20 @@ import dev.piko.shared.data.InstantMagnetRepository
 import dev.piko.shared.data.MoveHistory
 import dev.piko.shared.data.OfflinePackTracker
 import dev.piko.shared.data.PikoCacheStore
+import dev.piko.shared.jellyfin.JellyfinRepository
+import dev.piko.shared.plex.PlexRepository
+import dev.piko.shared.plex.PlexQrEncoder
 import dev.piko.shared.data.PikoTreeDatabaseFactory
 import dev.piko.shared.data.PikoAccountRepository
 import dev.piko.shared.data.PikoClientManager
 import dev.piko.shared.data.PreviewTempFolder
 import dev.piko.shared.data.TaskRepository
 import dev.piko.shared.download.PikoDownloadCoordinator
+import dev.piko.shared.data.PikoDriveRepository
+import dev.piko.shared.lan.LanShareHost
+import dev.piko.shared.lan.LanShareRepository
+import dev.piko.shared.lan.LanShareSettings
+import dev.piko.shared.lan.LanDiscovery
 import dev.piko.shared.media.PikoMediaRepository
 import dev.piko.shared.state.ArchiveBrowser
 import dev.piko.shared.state.ArchiveExtractSession
@@ -50,6 +58,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
@@ -69,8 +79,25 @@ class PikoServices(
     syncCipher: SyncCipher? = null,
     /** 用户自己部署的 MetaTube，两端传入；为 null 时设置里没有刮削一组（截图环境）。 */
     val metaTube: MetaTubeService? = null,
-    localFileAccess: (((String) -> Unit) -> dev.piko.shared.data.LocalFileAccess)? = null,
+    localFileAccess: (((String, io.github.nihildigit.pikpak.FileStat?) -> Unit) -> dev.piko.shared.data.LocalFileAccess)? = null,
+    /** SMB 挂载来源；与本机路径、WebDAV 来源一起组成挂载访问分派。 */
+    smbFileAccess: dev.piko.shared.data.LocalFileAccess? = null,
+    /** WebDAV 挂载来源；与其他网络挂载一起组成访问分派。 */
+    webDavFileAccess: dev.piko.shared.data.LocalFileAccess? = null,
+    /** 网络挂载密码的设备级保管处，不进入网盘同步。 */
+    localMountSecrets: dev.piko.shared.data.LocalMountSecrets? = null,
+    /** Jellyfin 只读客户端，由平台入口按设备名构造。 */
+    jellyfin: JellyfinRepository? = null,
+    /** Plex 只读客户端，由平台入口按设备名构造。 */
+    plex: PlexRepository? = null,
+    /** 二维码矩阵生成器；截图环境可为空。 */
+    val plexQrEncoder: PlexQrEncoder? = null,
     treeDatabaseFactory: PikoTreeDatabaseFactory? = null,
+    deviceName: String = "Piko",
+    platformName: String = "unknown",
+    lanSharesFactory: ((LanShareSettings, CoroutineScope) -> LanShareRepository?)? = null,
+    lanShareHostFactory: ((PikoDriveRepository, PikoUserPreferences, LanShareSettings, String) -> LanShareHost)? = null,
+    val lanDiscovery: LanDiscovery? = null,
 ) {
     val memoryGovernor = dev.piko.shared.memory.PikoMemoryGovernor.Shared
 
@@ -87,14 +114,46 @@ class PikoServices(
     val preferences: PikoUserPreferences =
         cacheStore?.let { AccountScopedPreferences(platformPreferences, clientManager, it) } ?: platformPreferences
 
-    val driveRepository: DriveRepository = DriveRepository(clientManager, preferences, cacheStore, treeDatabaseFactory = treeDatabaseFactory).also {
+    val lanShareSettings = LanShareSettings(
+        preferences,
+        backgroundScope,
+        accountProvider = { clientManager.currentClient.value?.account },
+        accountFlow = clientManager.currentClient.map { it?.account }.distinctUntilChanged(),
+    )
+    val lanShares: LanShareRepository? = lanSharesFactory?.invoke(lanShareSettings, backgroundScope)
+    val driveRepository: DriveRepository = DriveRepository(
+        clientManager,
+        preferences,
+        cacheStore,
+        treeDatabaseFactory = treeDatabaseFactory,
+        lanShares = lanShares,
+        jellyfin = jellyfin,
+        plex = plex,
+    ).also {
         val repository = it
-        it.localMounts.access = localFileAccess?.invoke { folder ->
-            repository.applyChange(dev.piko.shared.data.DriveChange.ContentsChanged(setOf(folder)))
+        it.localMounts.secrets = localMountSecrets
+        val localAccess = localFileAccess?.invoke { folder, file ->
+            if (file != null) {
+                // 只换这一行的封面/时长，不发目录变更，避免每张缩略图都重列整个目录。
+                repository.localMounts.updateCachedListing(folder, file)
+                repository.publishLocalMediaUpdate(folder, file)
+            } else {
+                // 文件夹封面暂无可直接替换的条目，仍走轻量重列；这类通知远少于文件缩略图。
+                repository.localMounts.invalidateListing(folder)
+                repository.applyChange(dev.piko.shared.data.DriveChange.ContentsChanged(setOf(folder)))
+            }
         }
+        it.localMounts.access = dev.piko.shared.data.CompositeLocalFileAccess(localAccess, smbFileAccess, webDavFileAccess)
+        smbFileAccess?.attachMounts(it.localMounts)
+        webDavFileAccess?.attachMounts(it.localMounts)
         mediaRepository.localMounts = it.localMounts
+        mediaRepository.lanShares = lanShares
+        mediaRepository.jellyfin = jellyfin
+        mediaRepository.plex = plex
         mediaRepository.metadataSink = it.metadataSink
     }
+    val lanShareHost: LanShareHost? = lanShareHostFactory?.invoke(driveRepository, preferences, lanShareSettings, deviceName)
+        ?.also { it.start() }
     internal val presentationStores = dev.piko.ui.workbench.AccountPresentationStores()
     val fileExecutionScopes = dev.piko.shared.state.AccountExecutionScopes(
         driveRepository, CoroutineScope(backgroundScope.coroutineContext + Dispatchers.Main.immediate),

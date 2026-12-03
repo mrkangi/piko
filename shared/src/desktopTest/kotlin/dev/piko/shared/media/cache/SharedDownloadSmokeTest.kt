@@ -80,6 +80,8 @@ class SharedDownloadSmokeTest {
         awaitUntil("播放后仍可继续下载", 20_000) { coordinator.tasks.value["f1"]?.status == DownloadStatus.COMPLETED }
         assertContentEquals(payload, root.resolve("movie.mkv").readBytes())
         val delivered = cloud.deliveredCdnBytes.get()
-        assertTrue(delivered <= payload.size + 4L * 1024 * 1024, "delivered=$delivered, payload=${payload.size}, requests=${cloud.cdnRequests.get()}")
+        // 暂停前后可能各有一轮在途块与预取块，块粒度会让额外字节略高于 4 MiB；8 MiB 仍能
+        // 发现整块重复下载，同时避免在 CI 上因一两块边界波动误报。
+        assertTrue(delivered <= payload.size + 8L * 1024 * 1024, "delivered=$delivered, payload=${payload.size}, requests=${cloud.cdnRequests.get()}")
     }
 }

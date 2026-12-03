@@ -19,15 +19,79 @@ import io.github.nihildigit.pikpak.FileKind
 import io.github.nihildigit.pikpak.FileStat
 import io.github.nihildigit.pikpak.StreamRole
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlin.io.encoding.Base64
 import kotlin.test.*
 
 class LocalMountsTest {
-    private fun preferences(): PikoUserPreferences = object : PikoUserPreferences by MemoryPreferences() {
+    private class TestPreferences : PikoUserPreferences by MemoryPreferences() {
         val mounts = MutableStateFlow("")
         override val localMountsFlow = mounts
         override suspend fun saveLocalMounts(serialized: String) { mounts.value = serialized }
+    }
+
+    private fun preferences(): TestPreferences = TestPreferences()
+
+    private class TestSecrets : LocalMountSecrets {
+        val passwords = mutableMapOf<Pair<String, String>, String>()
+        override suspend fun loadLocalMountPassword(account: String, mountId: String) = passwords[account to mountId]
+        override suspend fun saveLocalMountPassword(account: String, mountId: String, password: String) {
+            passwords[account to mountId] = password
+        }
+        override suspend fun clearLocalMountPassword(account: String, mountId: String) {
+            passwords.remove(account to mountId)
+        }
+    }
+
+    @Test fun smbPasswordStaysOutOfTheMountTableAndIsClearedOnUnmount() = smoke { scope ->
+        val preferences = preferences()
+        val secrets = TestSecrets()
+        val mounts = LocalMounts(preferences, { "account-a" }, {}, scope).apply { this.secrets = secrets }
+        val outcome = mounts.mountSmb(
+            SmbMountInfo(host = "nas", share = "media", path = "Movies"),
+            name = "NAS",
+            password = "hunter2",
+        )
+        assertTrue(outcome.mount.isSmb)
+        assertEquals("smb://nas/media/Movies", outcome.mount.localRootUriOrPath)
+        assertFalse(preferences.mounts.value.contains("hunter2"))
+        assertEquals("hunter2", secrets.passwords["account-a" to outcome.mount.mountId])
+        mounts.unmount(outcome.mount.location.id)
+        assertNull(secrets.passwords["account-a" to outcome.mount.mountId])
+    }
+
+    @Test fun webDavAddressesAreNormalizedAndValidated() {
+        assertEquals("https://nas.local:5006/dav/media", WebDavMountInfo.parse("nas.local:5006/dav/media/")?.url)
+        assertEquals("http://nas.local/dav", WebDavMountInfo.parse(" http://nas.local/dav/ ")?.url)
+        assertEquals("media", WebDavMountInfo.parse("https://nas.local/dav/%6Dedia/")?.defaultName)
+        assertEquals("WebDAV", WebDavMountInfo.parse("https://nas.local/dav/WebDAV")?.defaultName)
+        assertNull(WebDavMountInfo.parse(""))
+        assertNull(WebDavMountInfo.parse("https://"))
+        assertNull(WebDavMountInfo.parse("ftp://nas.local/dav"))
+        assertNull(WebDavMountInfo.parse("https://user:pass@nas.local/dav"))
+        assertNull(WebDavMountInfo.parse("https://nas.local/dav with space"))
+    }
+
+    @Test fun webDavPasswordStaysOutOfTheMountTableAndIsClearedOnUnmount() = smoke { scope ->
+        val preferences = preferences()
+        val secrets = TestSecrets()
+        val mounts = LocalMounts(preferences, { "account-a" }, {}, scope).apply { this.secrets = secrets }
+        val info = assertNotNull(WebDavMountInfo.parse("https://nas.local:5006/dav/media"))
+        val outcome = mounts.mountWebDav(info.copy(username = "piko"), name = "NAS WebDAV", password = "hunter2")
+        assertTrue(outcome.mount.isWebDav)
+        assertTrue(outcome.mount.isNetworkMount)
+        assertEquals("https://nas.local:5006/dav/media", outcome.mount.localRootUriOrPath)
+        assertEquals("webdav", outcome.mount.toFileStat().params["local_kind"])
+        assertFalse(preferences.mounts.value.contains("hunter2"))
+        assertEquals("hunter2", secrets.passwords["account-a" to outcome.mount.mountId])
+
+        val again = mounts.mountWebDav(info.copy(username = "piko"), name = "ignored", password = "")
+        assertTrue(again.alreadyMounted)
+        assertEquals(outcome.mount.mountId, again.mount.mountId)
+
+        mounts.unmount(outcome.mount.location.id)
+        assertNull(secrets.passwords["account-a" to outcome.mount.mountId])
     }
 
     @Test fun locationsRoundTripAndRejectTraversal() {
@@ -37,10 +101,14 @@ class LocalMountsTest {
             assertFalse(isDriveFolderId(location.id))
             assertFalse(location.id.contains("私人"))
         }
-        for (segment in listOf("..", ".", "", "/etc", "a/b", "a\\b", "C:", "\u0000")) {
+        for (segment in listOf("..", ".", "", "/etc", "a/b", "\u0000")) {
             assertFailsWith<IllegalArgumentException> { LocalLocation("mount-1", listOf(segment)) }
             val encoded = Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT).encode(segment.encodeToByteArray())
             if (segment.isNotEmpty()) assertNull(LocalLocation.of("piko-local-dir:mount-1/$encoded"))
+        }
+        for (segment in listOf("a\\b", "C:")) {
+            val location = LocalLocation("mount-1", listOf(segment))
+            assertEquals(location, LocalLocation.of(location.id))
         }
         assertNull(LocalLocation.of("piko-local-dir:../"))
         assertNull(LocalLocation.of("piko-local-file:mount-1/%%%"))
@@ -62,7 +130,7 @@ class LocalMountsTest {
 
     @Test fun historyDropsWholeInvalidFramesAndCollapsesAdjacentDuplicates() = smoke { scope ->
         val mounts = LocalMounts(preferences(), { "account-a" }, {}, scope)
-        val mount = mounts.mount("host", "/local", "Local")
+        val mount = mounts.mount("/local", "Local")
         val cloud = listOf(PikoDriveRepository.ROOT_BREADCRUMB, PikoPathBreadcrumb("host", "Cloud"))
         val other = listOf(PikoDriveRepository.ROOT_BREADCRUMB, PikoPathBreadcrumb("other", "Other"))
         val local = cloud + PikoPathBreadcrumb(mount.location.id, "Local")
@@ -86,7 +154,7 @@ class LocalMountsTest {
         val host = server.addFolder("host")
         val other = server.addFolder("other")
         val repo = PikoDriveRepository(server.provider(), preferences())
-        val mount = repo.localMounts.mount(host.id, "/local", "Local")
+        val mount = repo.localMounts.mount("/local", "Local")
         val store = MemoryCacheStore()
         val workspace = DriveWorkspace(repo, store, scope)
         val cloud = listOf(PikoDriveRepository.ROOT_BREADCRUMB, PikoPathBreadcrumb(host.id, "host"))
@@ -131,7 +199,7 @@ class LocalMountsTest {
 
     @Test fun immediateBackAfterUnmountCannotRaceTheMountCollector() = smoke { scope ->
         val repo = PikoDriveRepository(FakePikPakServer().provider(), preferences())
-        val mount = repo.localMounts.mount("", "/local", "Local")
+        val mount = repo.localMounts.mount("/local", "Local")
         val workspace = DriveWorkspace(repo, backgroundScope = scope)
         val root = listOf(PikoDriveRepository.ROOT_BREADCRUMB)
         workspace.updateFolderStack(root + PikoPathBreadcrumb(mount.location.id, "Local"))
@@ -149,7 +217,7 @@ class LocalMountsTest {
     @Test fun initialRestorePrunesUnmountedTabsAndAsynchronouslyLoadedRecentFolders() = smoke { scope ->
         val server = FakePikPakServer()
         val repo = PikoDriveRepository(server.provider(), preferences())
-        val mount = repo.localMounts.mount("", "/local", "Local")
+        val mount = repo.localMounts.mount("/local", "Local")
         repo.localMounts.unmount(mount.location.id)
         val accountKey = assertNotNull(repo.currentAccount).replace(Regex("[^A-Za-z0-9._@-]"), "_")
         val store = MemoryCacheStore()
@@ -184,10 +252,13 @@ class LocalMountsTest {
         var owner = "account-a"
         val refreshed = mutableListOf<Set<String>>()
         val mounts = LocalMounts(prefs, { owner }, { refreshed += it }, scope)
-        val entry = mounts.mount("host", "/private/root", "Local")
+        val entry = mounts.mount("/private/root", "Local")
         val nested = entry.location.child("season", true)
         val stack = listOf(PikoDriveRepository.ROOT_BREADCRUMB, PikoPathBreadcrumb("host", "Cloud"), PikoPathBreadcrumb(entry.location.id, "Local"), PikoPathBreadcrumb(nested.id, "season"))
-        assertEquals(stack, mounts.restoredStack(stack))
+        assertEquals(
+            listOf(PikoDriveRepository.ROOT_BREADCRUMB, DeviceLocation.rootCrumb(), DeviceLocation.selfCrumb()) + stack.drop(2),
+            mounts.restoredStack(stack),
+        )
         mounts.pin(entry.location.id, true)
         val reloaded = LocalMounts(prefs, { owner }, {}, scope)
         assertTrue(reloaded.all().single().pinned)
@@ -197,18 +268,18 @@ class LocalMountsTest {
         assertTrue(mounts.all().isEmpty())
         owner = "account-a"
         assertTrue(mounts.isMountedCached(nested.id))
-        assertEquals(listOf(entry.location.id), mounts.roots("host").map { it.id })
+        assertEquals(listOf(entry.location.id), mounts.roots().map { it.id })
         mounts.unmount(entry.location.id)
         assertTrue(mounts.all().isEmpty())
         assertEquals(stack.take(2), mounts.restoredStack(stack))
-        assertTrue(refreshed.any { "host" in it })
+        assertTrue(refreshed.any { DeviceLocation.SELF_ID in it })
     }
 
     @Test fun browsableMergeTraversalAndUnavailableRootsStayVisibleWithoutCloudLocalIds() = smoke { _ ->
         val server = FakePikPakServer()
         val host = server.addFolder("host")
         val repo = PikoDriveRepository(server.provider(), preferences())
-        val mount = repo.localMounts.mount(host.id, "/local", "Local")
+        val mount = repo.localMounts.mount("/local", "Local")
         var unavailable = false
         val video = FileStat(id = mount.location.child("movie.mkv", false).id, name = "movie.mkv", parentId = mount.location.id, params = mapOf("duration" to "120.5"))
         repo.localMounts.access = object : LocalFileAccess {
@@ -219,12 +290,12 @@ class LocalMountsTest {
             override suspend fun playbackPath(mount: LocalMount, location: LocalLocation) = "/local/movie.mkv"
             override suspend fun probe(mount: LocalMount, location: LocalLocation) = video
         }
-        val listing = repo.listBrowsable(host.id, PikoFileSortOrder.NAME_ASC).getOrThrow()
+        val listing = repo.listBrowsable(DeviceLocation.SELF_ID, PikoFileSortOrder.NAME_ASC).getOrThrow()
         assertEquals(listOf(mount.location.id), listing.map { it.id })
         val before = server.count("GET /drive/v1/files")
         assertEquals(video, repo.listBrowsable(mount.location.id, PikoFileSortOrder.NAME_ASC).getOrThrow().single())
         assertEquals(before, server.count("GET /drive/v1/files"))
-        val discovery = VideoDiscovery(repo, assertNotNull(repo.currentAccount), host.id)
+        val discovery = VideoDiscovery(repo, assertNotNull(repo.currentAccount), DeviceLocation.SELF_ID)
         assertEquals(mount.location.id, discovery.next()?.files?.single()?.id)
         assertEquals(video.id, discovery.next()?.candidates?.single()?.id)
         val media = PikoMediaRepository(server.provider()).apply { localMounts = repo.localMounts }
@@ -241,27 +312,54 @@ class LocalMountsTest {
         media.reportPlay(video.id, 20_000, 120_500)
         assertNull(media.cloudPlaybackPosition(video.id))
         val index = FolderIndex()
-        index.listed(host.id, listOf(mount.toFileStat()))
-        index.seed(mapOf(mount.location.id to "Local"), mapOf(mount.location.id to host.id))
+        index.listed(DeviceLocation.SELF_ID, listOf(mount.toFileStat()))
+        index.seed(mapOf(mount.location.id to "Local"), mapOf(mount.location.id to DeviceLocation.SELF_ID))
         assertTrue(index.flow.value.nodes.isEmpty())
         assertTrue(repo.getFileDetail(video.id).isFailure)
         assertTrue(repo.rename(video.id, "new.mkv").isFailure)
         unavailable = true
         assertTrue(repo.listBrowsable(mount.location.id, PikoFileSortOrder.NAME_ASC).isFailure)
-        assertTrue(repo.listBrowsable(host.id, PikoFileSortOrder.NAME_ASC).getOrThrow().any { it.id == mount.location.id })
+        assertTrue(repo.listBrowsable(host.id, PikoFileSortOrder.NAME_ASC).getOrThrow().none { it.id == mount.location.id })
+    }
+
+    @Test fun deviceNamespaceListsSelfAndMountsAndResolvesPath() = smoke { _ ->
+        val server = FakePikPakServer()
+        val repo = PikoDriveRepository(server.provider(), preferences())
+        val mount = repo.localMounts.mount("/local", "Local")
+
+        assertTrue(repo.listBrowsable("", PikoFileSortOrder.NAME_ASC).getOrThrow().any { it.id == DeviceLocation.ROOT_ID })
+        assertEquals(
+            listOf(DeviceLocation.SELF_ID),
+            repo.listBrowsable(DeviceLocation.ROOT_ID, PikoFileSortOrder.NAME_ASC).getOrThrow().map { it.id },
+        )
+        assertEquals(
+            listOf(mount.location.id),
+            repo.listBrowsable(DeviceLocation.SELF_ID, PikoFileSortOrder.NAME_ASC).getOrThrow().map { it.id },
+        )
+        assertEquals(
+            listOf(
+                PikoDriveRepository.ROOT_BREADCRUMB,
+                DeviceLocation.rootCrumb(),
+                DeviceLocation.selfCrumb(),
+                PikoPathBreadcrumb(mount.location.id, "Local"),
+            ),
+            repo.knownLocalPath(mount.location.id),
+        )
+        assertTrue(repo.getFileDetail(DeviceLocation.ROOT_ID).isFailure)
+        assertFalse(repo.isFolderGone(DeviceLocation.SELF_ID))
     }
 
     @Test fun duplicateMountReusesExistingEntryAndFormatsDisplayPaths() = smoke { scope ->
         val prefs = preferences()
         val mounts = LocalMounts(prefs, { "account-a" }, {}, scope)
-        val first = mounts.mountOrExisting("host", "/data/media", "Media")
+        val first = mounts.mountOrExisting("/data/media", "Media")
         assertFalse(first.alreadyMounted)
-        val second = mounts.mountOrExisting("host", "/data/media", "MediaDup")
+        val second = mounts.mountOrExisting("/data/media", "MediaDup")
         assertTrue(second.alreadyMounted)
         assertEquals(first.mount.mountId, second.mount.mountId)
-        assertEquals(1, mounts.roots("host").size)
+        assertEquals(1, mounts.roots().size)
 
-        val otherFolder = mounts.mountOrExisting("other-host", "/data/media", "Media")
+        val otherFolder = mounts.mountOrExisting("/other/media", "Media")
         assertFalse(otherFolder.alreadyMounted)
         assertNotEquals(first.mount.mountId, otherFolder.mount.mountId)
 
@@ -276,11 +374,53 @@ class LocalMountsTest {
         )
     }
 
+    @Test fun restoringBeforeTheMountTableLoadsKeepsTheLocalPath() = smoke { scope ->
+        val preferences = object : PikoUserPreferences by MemoryPreferences() {
+            override val localMountsFlow = MutableSharedFlow<String>()
+        }
+        val mounts = LocalMounts(preferences, { "account-a" }, {}, scope)
+        val local = PikoPathBreadcrumb(LocalLocation("mount-1", listOf("season")).id, "season")
+        val stack = listOf(
+            PikoDriveRepository.ROOT_BREADCRUMB,
+            DeviceLocation.rootCrumb(),
+            DeviceLocation.selfCrumb(),
+            local,
+        )
+        assertEquals(stack, mounts.restoredStack(stack))
+    }
+
+    @Test fun repeatedListingsReuseTheShortCacheAndCanBeInvalidated() = smoke { scope ->
+        val mounts = LocalMounts(preferences(), { "account-a" }, {}, scope)
+        val mount = mounts.mount("/local", "Local")
+        var calls = 0
+        val file = FileStat(
+            id = mount.location.child("photo.jpg", false).id,
+            name = "photo.jpg",
+            parentId = mount.location.id,
+            thumbnailLink = "content://photo",
+        )
+        mounts.access = object : LocalFileAccess {
+            override suspend fun list(mount: LocalMount, location: LocalLocation): List<FileStat> {
+                calls++
+                return listOf(file)
+            }
+            override suspend fun playbackPath(mount: LocalMount, location: LocalLocation) = "/local/photo.jpg"
+            override suspend fun probe(mount: LocalMount, location: LocalLocation) = null
+        }
+        assertEquals(listOf(file), mounts.list(mount.location.id))
+        assertEquals(listOf(file), mounts.cachedListing(mount.location.id))
+        assertEquals(1, calls)
+        mounts.invalidateListing(mount.location.id)
+        assertNull(mounts.cachedListing(mount.location.id))
+        assertEquals(listOf(file), mounts.list(mount.location.id))
+        assertEquals(2, calls)
+    }
+
     @Test fun gallerySessionIncludesImagesByDefaultAndTogglesDynamically() = smoke { scope ->
         val server = FakePikPakServer()
         val host = server.addFolder("gallery-host")
         val repo = PikoDriveRepository(server.provider(), preferences())
-        val mount = repo.localMounts.mount(host.id, "/local-gallery", "LocalGallery")
+        val mount = repo.localMounts.mount("/local-gallery", "LocalGallery")
         val localVideo = FileStat(
             id = mount.location.child("clip.mp4", false).id,
             name = "clip.mp4",
@@ -302,7 +442,7 @@ class LocalMountsTest {
 
         val gallery = GallerySession(repo, scope)
         assertTrue(gallery.includeImages)
-        gallery.open(listOf(PikoDriveRepository.ROOT_BREADCRUMB, PikoPathBreadcrumb(host.id, "gallery-host")))
+        gallery.open(listOf(PikoDriveRepository.ROOT_BREADCRUMB, DeviceLocation.rootCrumb(), DeviceLocation.selfCrumb()))
         kotlinx.coroutines.withTimeout(5_000) {
             while (!gallery.isComplete) kotlinx.coroutines.delay(20)
         }

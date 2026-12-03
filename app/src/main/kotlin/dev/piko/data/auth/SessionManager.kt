@@ -15,6 +15,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import dev.piko.shared.data.newClientDeviceId
 import dev.piko.shared.log.PikoLog
 import dev.piko.shared.net.ProxySetting
 import kotlinx.coroutines.flow.Flow
@@ -99,11 +100,15 @@ class SessionManager(private val context: Context) : PikoUserPreferences {
         val SAVE_AS_REFERENCE = booleanPreferencesKey("save_as_reference")
         val CONCURRENT_ACCELERATION = booleanPreferencesKey("concurrent_acceleration")
         val DOWNLOAD_DIR_PATH = stringPreferencesKey("download_dir_path")
+        /** 沿用旧键值，避免升级后更换本机在 Jellyfin、Plex 与局域网共享中的身份。 */
+        val CLIENT_DEVICE_ID = stringPreferencesKey("remote_device_id")
         val SPOILER_BLUR_ENABLED = booleanPreferencesKey("spoiler_blur_enabled")
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         val AUTO_DETECT_CLIPBOARD_LINKS = booleanPreferencesKey("auto_detect_clipboard_links")
         val REDUCE_MOTION = booleanPreferencesKey("reduce_motion")
         val HARDWARE_DECODING = booleanPreferencesKey("hardware_decoding")
+        val COMPATIBLE_HARDWARE_DECODING = booleanPreferencesKey("compatible_hardware_decoding")
+        val MULTI_WINDOW_PLAYER = booleanPreferencesKey("multi_window_player")
         val PLAYBACK_MAX_HEIGHT = intPreferencesKey("playback_max_height")
         // 不沿用开发期的 download_max_height：那时它只是对话框的默认选中，存过的值换到新语义就成了「不再询问」
         val DOWNLOAD_MAX_HEIGHT = intPreferencesKey("download_default_max_height")
@@ -140,6 +145,9 @@ class SessionManager(private val context: Context) : PikoUserPreferences {
         val PER_FOLDER_SORT_ENABLED = booleanPreferencesKey("per_folder_sort_enabled")
         val FOLDER_SORT_ORDERS = stringPreferencesKey("folder_sort_orders")
         val LOCAL_MOUNTS = stringPreferencesKey("local_mounts")
+        val LAN_SHARE_SETTINGS = stringPreferencesKey("lan_share_settings")
+        val JELLYFIN_SERVERS = stringPreferencesKey("jellyfin_servers")
+        val PLEX_ACCOUNTS = stringPreferencesKey("plex_accounts")
         val GALLERY_SHOW_IMAGES = booleanPreferencesKey("gallery_show_images")
         val BATCH_RENAME = stringPreferencesKey("batch_rename")
         val VAULT_ARCHIVE_OPTIONS = stringPreferencesKey("vault_archive_options")
@@ -148,6 +156,11 @@ class SessionManager(private val context: Context) : PikoUserPreferences {
         val IGNORED_UPDATE_VERSION = stringPreferencesKey("ignored_update_version")
         val METATUBE_URL = stringPreferencesKey("metatube_url")
         val METATUBE_TOKEN = stringPreferencesKey("metatube_token")
+        // 设备本地的应用锁，不跨设备同步，也不进入 PikoSettingsSync
+        val APP_PIN_HASH = stringPreferencesKey("app_pin_hash")
+        val RECENTS_MASK_ENABLED = booleanPreferencesKey("recents_mask_enabled")
+        val APP_LOCK_TIMEOUT = stringPreferencesKey("app_lock_timeout")
+        val APP_LOCK_BIOMETRIC_ENABLED = booleanPreferencesKey("app_lock_biometric_enabled")
     }
 
     /**
@@ -196,6 +209,50 @@ class SessionManager(private val context: Context) : PikoUserPreferences {
         }
     }
 
+    /** 应用锁 PIN 的 PBKDF2 摘要；null 表示没有开启应用锁。仅 Android 使用。 */
+    val appPinHashFlow: Flow<String?> = preference { it[PreferencesKeys.APP_PIN_HASH] }
+
+    suspend fun appPinHash(): String? = context.dataStore.data.first()[PreferencesKeys.APP_PIN_HASH]
+
+    suspend fun setAppPinHash(stored: String?) {
+        context.dataStore.edit { preferences ->
+            if (stored == null) preferences.remove(PreferencesKeys.APP_PIN_HASH) else preferences[PreferencesKeys.APP_PIN_HASH] = stored
+        }
+    }
+
+    /** 多任务列表是否隐藏应用画面，默认开启。仅 Android 使用。 */
+    val recentsMaskFlow: Flow<Boolean> = preference { it[PreferencesKeys.RECENTS_MASK_ENABLED] ?: true }
+
+    suspend fun setRecentsMaskEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.RECENTS_MASK_ENABLED] = enabled
+        }
+    }
+
+    /** 退到后台后重新上锁的等待时间；默认保持旧行为，只在冷启动时上锁。 */
+    val appLockTimeoutFlow: Flow<dev.piko.ui.platform.AppLockTimeout> = preference { preferences ->
+        preferences[PreferencesKeys.APP_LOCK_TIMEOUT]
+            ?.let { name -> runCatching { dev.piko.ui.platform.AppLockTimeout.valueOf(name) }.getOrNull() }
+            ?: dev.piko.ui.platform.AppLockTimeout.NEVER
+    }
+
+    suspend fun setAppLockTimeout(timeout: dev.piko.ui.platform.AppLockTimeout) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.APP_LOCK_TIMEOUT] = timeout.name
+        }
+    }
+
+    /** 是否允许用系统生物识别解锁应用锁。 */
+    val appLockBiometricEnabledFlow: Flow<Boolean> = preference { preferences ->
+        preferences[PreferencesKeys.APP_LOCK_BIOMETRIC_ENABLED] ?: false
+    }
+
+    suspend fun setAppLockBiometricEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.APP_LOCK_BIOMETRIC_ENABLED] = enabled
+        }
+    }
+
     override val autoCheckUpdatesFlow: Flow<Boolean> = preference { it[PreferencesKeys.AUTO_CHECK_UPDATES] ?: true }
 
     override suspend fun setAutoCheckUpdates(enabled: Boolean) {
@@ -225,6 +282,29 @@ class SessionManager(private val context: Context) : PikoUserPreferences {
     override suspend fun setHardwareDecoding(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.HARDWARE_DECODING] = enabled
+        }
+    }
+
+    override val compatibleHardwareDecodingFlow: Flow<Boolean> =
+        preference { it[PreferencesKeys.COMPATIBLE_HARDWARE_DECODING] ?: false }
+
+    override suspend fun setCompatibleHardwareDecoding(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.COMPATIBLE_HARDWARE_DECODING] = enabled
+        }
+    }
+
+    /**
+     * 每个视频开一个独立窗口，最多 3 个。默认在 Quest 这类头显上打开，其余设备默认应用内播放。
+     * 每台设备各自的，不同步：手机与头显的窗口能力不一样。
+     */
+    val multiWindowPlayerFlow: Flow<Boolean> = preference {
+        it[PreferencesKeys.MULTI_WINDOW_PLAYER] ?: dev.piko.platform.MultiWindowSupport.defaultEnabled(context)
+    }
+
+    suspend fun setMultiWindowPlayer(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.MULTI_WINDOW_PLAYER] = enabled
         }
     }
 
@@ -489,6 +569,18 @@ class SessionManager(private val context: Context) : PikoUserPreferences {
         }
     }
 
+    override suspend fun loadOrCreateClientDeviceId(): String {
+        val current = context.dataStore.data.first()[PreferencesKeys.CLIENT_DEVICE_ID]
+        if (!current.isNullOrBlank()) return current
+        val created = newClientDeviceId()
+        context.dataStore.edit { preferences ->
+            if (preferences[PreferencesKeys.CLIENT_DEVICE_ID].isNullOrBlank()) {
+                preferences[PreferencesKeys.CLIENT_DEVICE_ID] = created
+            }
+        }
+        return context.dataStore.data.first()[PreferencesKeys.CLIENT_DEVICE_ID].orEmpty().ifBlank { created }
+    }
+
     override suspend fun loadUploadTasks(): String =
         context.downloadsDataStore.data.first()[UPLOAD_TASKS].orEmpty()
 
@@ -572,6 +664,19 @@ class SessionManager(private val context: Context) : PikoUserPreferences {
     override val localMountsFlow: Flow<String> = preference { it[PreferencesKeys.LOCAL_MOUNTS].orEmpty() }
     override suspend fun saveLocalMounts(serialized: String) {
         context.dataStore.edit { it[PreferencesKeys.LOCAL_MOUNTS] = serialized }
+    }
+    override val jellyfinServersFlow: Flow<String> = preference { it[PreferencesKeys.JELLYFIN_SERVERS].orEmpty() }
+    override suspend fun saveJellyfinServers(serialized: String) {
+        context.dataStore.edit { it[PreferencesKeys.JELLYFIN_SERVERS] = serialized }
+    }
+    override val plexAccountsFlow: Flow<String> = preference { it[PreferencesKeys.PLEX_ACCOUNTS].orEmpty() }
+    override suspend fun savePlexAccounts(serialized: String) {
+        context.dataStore.edit { it[PreferencesKeys.PLEX_ACCOUNTS] = serialized }
+    }
+
+    override val lanShareSettingsFlow: Flow<String> = preference { it[PreferencesKeys.LAN_SHARE_SETTINGS].orEmpty() }
+    override suspend fun saveLanShareSettings(serialized: String) {
+        context.dataStore.edit { it[PreferencesKeys.LAN_SHARE_SETTINGS] = serialized }
     }
 
     override val batchRenameFlow: Flow<String> = preference { it[PreferencesKeys.BATCH_RENAME].orEmpty() }

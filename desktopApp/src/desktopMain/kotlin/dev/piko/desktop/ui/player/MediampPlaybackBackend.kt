@@ -9,15 +9,19 @@ import dev.piko.desktop.LinuxDesktop
 import dev.piko.desktop.isLinux
 import dev.piko.desktop.isMacOs
 import dev.piko.shared.log.PikoLog
+import dev.piko.shared.PikoHome
 import dev.piko.shared.media.player.ExternalSubtitle
 import dev.piko.shared.media.player.MPV_SUBTITLE_LANGUAGES
 import dev.piko.shared.media.player.MediaTrack
 import dev.piko.shared.media.player.MpvTrackSnapshot
+import dev.piko.shared.media.player.MpvVrShaderSession
 import dev.piko.shared.media.player.PlaybackBackend
 import dev.piko.shared.media.player.PlaybackBackendEvent
+import dev.piko.shared.media.player.PlaybackBuffering
 import dev.piko.shared.media.player.PlaybackTarget
 import dev.piko.shared.media.player.PlayerAspectRatio
 import dev.piko.shared.media.player.VideoCropRegion
+import dev.piko.shared.media.player.VrModeState
 import kotlin.math.ln
 import dev.piko.shared.media.player.mpvSubtitleAddCommands
 import dev.piko.shared.media.player.mpvSubtitleSelectCommand
@@ -49,6 +53,7 @@ import org.openani.mediamp.mpv.JvmMpvMediampPlayer
 import org.openani.mediamp.mpv.MPVHandle
 import org.openani.mediamp.source.UriMediaData
 import java.io.File
+import kotlin.math.ceil
 
 /**
  * MediaMP（mpv 后端）到共用播放接口的转接。
@@ -59,11 +64,13 @@ import java.io.File
 internal class MediampPlaybackBackend(
     val player: MediampPlayer,
     private val scope: CoroutineScope,
-    preview: Boolean = false,
+    private val preview: Boolean = false,
     // 见 VideoPreviewSupport.rememberPreviewBackend
     private val keyframeStart: Boolean = false,
     /** 设置里的「硬件解码」，见 PikoUserPreferences.hardwareDecodingFlow。 */
     hardwareDecoding: Boolean = true,
+    /** 设置里的「兼容硬解」：帧拷回内存，见 PikoUserPreferences.compatibleHardwareDecodingFlow。 */
+    compatibleHardwareDecoding: Boolean = false,
 ) : PlaybackBackend {
     private val bufferingFeature = player.features[Buffering.Key]
     private val speedFeature = player.features[PlaybackSpeed.Key]
@@ -71,6 +78,18 @@ internal class MediampPlaybackBackend(
     private val audioFeature = player.features[AudioLevelController.Key]
     private val metadataFeature = player.features[MediaMetadata.Key]
     private val mpv: MPVHandle? = mpvHandleOf(player)
+
+    // 着色器放在缓存目录，与日志、图片缓存同一层。写不进去就不给 VR 入口
+    private val vrShaderSession: MpvVrShaderSession? =
+        if (preview) null else MpvVrShaderSession(PikoHome.root.resolve("cache/mpv").toFile())
+    override val supportsVrMode: Boolean get() = mpv != null && vrShaderSession?.isAvailable == true
+    private var currentVrMode by mutableStateOf(VrModeState())
+    override val vrMode: VrModeState get() = currentVrMode
+    private var vrShaderLoaded = false
+
+    // 预览播放器按实测码率调整解复用缓存，见 PlaybackBuffering
+    @Volatile private var mediaBytesPerSecond: Long? = null
+    @Volatile private var bufferAheadSeconds: Int = if (preview) PREVIEW_CACHE_SECONDS else 0
 
     override var positionMillis by mutableLongStateOf(0L)
         private set
@@ -128,6 +147,7 @@ internal class MediampPlaybackBackend(
         closing = true
         awaitingReady = false
         manualSeeking = false
+        vrShaderSession?.clear()
     }
 
     // 正常播放时在 scope 的调度器（Compose 主线程）上读写，关闭时由后台清理回调复位。
@@ -149,6 +169,8 @@ internal class MediampPlaybackBackend(
             // 各自以前台身份往后读几百 MB，把账号的连接占满，其余请求首字节要等十几秒
             mpv?.setPropertyString("demuxer-max-bytes", "${8 * MIB}")
             mpv?.setPropertyString("demuxer-max-back-bytes", "${4 * MIB}")
+            // 码率高于缓存供给时，攒够两秒再恢复，避免 loading→播一秒→loading 的锯齿
+            mpv?.setPropertyString("cache-pause-wait", "2")
             // 字节上限对低码率的流不够：720P 转码约 120 KB/s，8 MiB 是一分多钟，比随机片段的一整段还长。
             // 预渲染的两个播放器暂停着也会读满它，把下一段的预取挤慢，所以再按时长卡一道
             mpv?.setPropertyString("cache-secs", "$PREVIEW_CACHE_SECONDS")
@@ -160,6 +182,7 @@ internal class MediampPlaybackBackend(
         // MediaMP 写死 hwdec=auto。这里在打开文件之前改属性就够了，不必经它的 configureOptions：mpv 的 hwdec 运行时可改，
         // 下一次建解码器时生效。只关解码，画面照旧经 D3D11 交给 Skia
         if (!hardwareDecoding) mpv?.setPropertyString("hwdec", "no")
+        else if (compatibleHardwareDecoding) mpv?.setPropertyString("hwdec", "auto-copy")
         scope.launch {
             player.currentPositionMillis.collect { pos ->
                 if (manualSeeking && pos != positionMillis) {
@@ -408,7 +431,23 @@ internal class MediampPlaybackBackend(
     /** 见 PreviewBackend.setBufferAhead。mpv 的缓存选项改了下一轮读即生效，不必重开文件。 */
     fun setBufferAhead(seconds: Int) {
         if (closing) return
+        bufferAheadSeconds = seconds
         mpv?.setPropertyString("cache-secs", "$seconds")
+        if (preview) applyPreviewBufferBudget()
+    }
+
+    override fun tuneBuffering(mediaBytesPerSecond: Long?) {
+        val rate = mediaBytesPerSecond?.takeIf { it > 0L } ?: return
+        this.mediaBytesPerSecond = rate
+        if (preview) applyPreviewBufferBudget()
+    }
+
+    private fun applyPreviewBufferBudget() {
+        if (closing) return
+        val handle = mpv ?: return
+        val bytes = PlaybackBuffering.previewForwardBytes(mediaBytesPerSecond, bufferAheadSeconds) ?: return
+        handle.setPropertyString("demuxer-max-bytes", "$bytes")
+        handle.setPropertyString("demuxer-max-back-bytes", "${PlaybackBuffering.previewBackBytes(bytes)}")
     }
 
     // 读不到时 MPVHandle 可能抛错而不是返回 null（属性在当前文件上不存在），统一当作读不到
@@ -457,6 +496,51 @@ internal class MediampPlaybackBackend(
         } else {
             resetMpvCropZoom()
         }
+    }
+
+    override fun setVrMode(mode: VrModeState) {
+        if (closing || !supportsVrMode) return
+        val next = mode.normalized()
+        if (next == currentVrMode) return
+        currentVrMode = next
+        val handle = mpv ?: return
+        val session = vrShaderSession ?: return
+        if (next.enabled) {
+            val pass = vrPassSize(handle)
+            val path = session.writeNext(next, pass?.first, pass?.second) ?: return
+            if (!vrShaderLoaded) {
+                // 透视投影按窗口实际宽高比算，画面铺满窗口；框选填充留下的缩放会叠加在球面上，先清掉。
+                // 只在进入 VR 时写一次，拖动视角不再重复配置 vo
+                handle.setPropertyString("keepaspect", "no")
+                handle.setPropertyString("panscan", "0.0")
+                resetMpvCropZoom()
+            }
+            handle.command("no-osd", "change-list", "glsl-shaders", "set", path)
+            vrShaderLoaded = true
+        } else {
+            if (vrShaderLoaded) {
+                handle.command("no-osd", "change-list", "glsl-shaders", "clr", "")
+                vrShaderLoaded = false
+            }
+            session.clear()
+            // 让 MediaMP 按当前所选重新下发 keepaspect、panscan 与框选缩放
+            setAspectRatio(currentAspectRatio ?: PlayerAspectRatio.Fit)
+        }
+    }
+
+    /**
+     * VR 着色器 pass 的渲染尺寸：屏幕的 1.25 倍，且不超过源分辨率。读不到就退回源尺寸。
+     * `MAINPRESUB` 在放大之前执行，不限定会按 8K 源逐像素跑。
+     */
+    private fun vrPassSize(handle: MPVHandle): Pair<Int, Int>? {
+        val osdWidth = handle.getPropertyString("osd-width")?.toIntOrNull() ?: 0
+        val osdHeight = handle.getPropertyString("osd-height")?.toIntOrNull() ?: 0
+        if (osdWidth <= 0 || osdHeight <= 0) return null
+        val sourceWidth = handle.getPropertyString("video-params/w")?.toIntOrNull() ?: 0
+        val sourceHeight = handle.getPropertyString("video-params/h")?.toIntOrNull() ?: 0
+        val width = ceil(osdWidth * VR_PASS_SCALE).toInt().let { if (sourceWidth > 0) minOf(it, sourceWidth) else it }
+        val height = ceil(osdHeight * VR_PASS_SCALE).toInt().let { if (sourceHeight > 0) minOf(it, sourceHeight) else it }
+        return width to height
     }
 
     private fun applyMpvCropRegion(region: VideoCropRegion) {
@@ -522,6 +606,9 @@ private const val MIB = 1024 * 1024
 private const val PREVIEW_CACHE_SECONDS = 8
 private const val PREVIEW_PROBE_BYTES = 1024 * 1024
 private const val PREVIEW_ANALYZE_SECONDS = 1
+
+/** VR 着色器按屏幕的 1.25 倍渲染再缩回：略有超采样，像素量仍远小于 8K 源。 */
+private const val VR_PASS_SCALE = 1.25f
 
 /** 句柄取不到时退回 MediaMP 读的轨道：音轨没有语言，也分不出外挂。 */
 private fun snapshotOf(feature: MediaMetadata, audio: List<AudioTrack>, subtitles: List<SubtitleTrack>) = MpvTrackSnapshot(

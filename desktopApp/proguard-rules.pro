@@ -65,7 +65,7 @@
 -keep class io.ktor.client.engine.okhttp.OkHttpEngineContainer { *; }
 -keep class io.ktor.serialization.kotlinx.json.KotlinxSerializationJsonExtensionProvider { *; }
 -keep class org.slf4j.simple.SimpleServiceProvider { *; }
-
+-keep class org.slf4j.nop.NOPServiceProvider { *; }
 # kotlinx.serialization：生成的 serializer 经伴生对象的 serializer() 查找
 -keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod
 -keepclassmembers class * {
@@ -88,5 +88,10 @@
 -dontwarn org.slf4j.**
 -dontwarn kotlinx.coroutines.debug.**
 -dontwarn javax.annotation.**
+-dontwarn javax.el.**
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn org.jetbrains.annotations.**
+
+# Jellyfin SDK 传递引入的 kotlin-logging 内含 Logback 适配类，桌面端实际使用 slf4j-nop
+-dontwarn io.github.oshai.kotlinlogging.logback.**
+-dontwarn ch.qos.logback.**

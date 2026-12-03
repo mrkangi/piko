@@ -11,9 +11,11 @@ import androidx.compose.ui.Modifier
 import dev.piko.data.auth.AppLanguage
 import dev.piko.shared.media.player.PlaybackBackend
 import dev.piko.ui.adaptive.FormFactor
+import dev.piko.ui.screens.player.SeekPreviewSupport
 import dev.piko.ui.theme.MotionStyle
 import dev.piko.ui.theme.PikoMotionScale
 import dev.piko.update.AppUpdateService
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -45,6 +47,12 @@ interface PikoPlatform {
 
     /** 当前设备的登录启动能力；开发启动器和不支持的平台不提供。 */
     val launchAtStartup: LaunchAtStartup? get() = null
+
+    /**
+     * 播放时每个视频开一个独立窗口（最多 3 个）。Android 在 Quest 这类多窗口设备上提供；
+     * 桌面端本来就是独立窗口，不需要这个开关。
+     */
+    val multiWindowPlayer: PlatformToggle? get() = null
 
     /** 仅在系统托盘可用时提供。 */
     val closeToTray: PlatformToggle? get() = null
@@ -110,6 +118,9 @@ interface PikoPlatform {
     /** 为 null 表示该平台不提供片段下载的画面预览，入口随之隐藏。 */
     val videoPreview: VideoPreviewSupport?
 
+    /** 为 null 表示该平台不支持拖动进度的帧预览；Android 用系统解码器，桌面端暂不提供。 */
+    val seekPreviews: SeekPreviewSupport? get() = null
+
     /** 为 null 表示该平台不能由应用自己登记为磁力链接与种子文件的打开方式，设置页不给入口。 */
     val linkAssociation: LinkAssociation?
 
@@ -119,6 +130,12 @@ interface PikoPlatform {
 
     /** 后台不受限运行（Android 电池优化白名单），桌面端为 null。 */
     val backgroundTransferAccess: BackgroundTransferAccess? get() = null
+
+    /**
+     * 设备本地的应用锁与多任务遮罩。桌面端没有这项能力，保持为 null；设置页据此隐藏入口。
+     * PIN 与遮罩开关都只存在本机，不随账号或设置同步。
+     */
+    val appLock: AppLock? get() = null
 
     /** 当前是否尚未在系统「默认打开」中添加 PikPak 分享与跳转域名，用于「我的」页提醒卡片。 */
     suspend fun needsAppLinkPrompt(): Boolean = false
@@ -278,6 +295,59 @@ interface BackgroundTransferAccess {
     fun requestUnrestricted()
 }
 
+/** [AppLock.verifyPin] 的结果。等待中的秒数用于锁屏显示倒计时，不影响已解锁的会话。 */
+sealed interface PinVerification {
+    data object Verified : PinVerification
+    data object Incorrect : PinVerification
+    data class Blocked(val secondsRemaining: Int) : PinVerification
+}
+
+/** 应用退到后台后多久重新上锁。 */
+enum class AppLockTimeout(val millis: Long?) {
+    NEVER(null),
+    IMMEDIATELY(0L),
+    ONE_MINUTE(60_000L),
+    FIVE_MINUTES(5 * 60_000L),
+    FIFTEEN_MINUTES(15 * 60_000L),
+}
+
+private object AppLockDefaults {
+    val falseFlow = MutableStateFlow(false)
+    val timeoutFlow = MutableStateFlow(AppLockTimeout.NEVER)
+}
+
+/**
+ * 应用锁。默认在冷启动恢复上次登录的账号后要求输入 PIN；开启自动锁定后，应用退到后台
+ * 超过设定的时间也会重新上锁。同一进程内手动登录不补锁。
+ */
+interface AppLock {
+    val configured: StateFlow<Boolean>
+    val locked: StateFlow<Boolean>
+    val recentsMaskEnabled: StateFlow<Boolean>
+    val biometricAvailable: StateFlow<Boolean> get() = AppLockDefaults.falseFlow
+    val biometricEnabled: StateFlow<Boolean> get() = AppLockDefaults.falseFlow
+    val autoLockTimeout: StateFlow<AppLockTimeout> get() = AppLockDefaults.timeoutFlow
+
+    suspend fun setPin(pin: String)
+    suspend fun clearPin()
+    suspend fun verifyPin(pin: String): PinVerification
+    suspend fun setRecentsMaskEnabled(enabled: Boolean)
+    suspend fun setBiometricEnabled(enabled: Boolean) {}
+    suspend fun setAutoLockTimeout(timeout: AppLockTimeout) {}
+
+    /** 立即回到锁屏；没有设置 PIN 时什么也不做。 */
+    fun lockNow() {}
+
+    /** 调起系统生物识别；不可用、未开启或用户取消时返回 false。 */
+    suspend fun authenticateBiometric(): Boolean = false
+
+    /**
+     * 启动恢复结束时调用一次。[hasAccount] 为 true 时按 PIN 配置上锁；
+     * 冷启动停在登录页说明本次是手动登录，后续进入主界面不再补锁。
+     */
+    fun onStartupRestored(hasAccount: Boolean)
+}
+
 fun interface ExternalVideoPlayer {
     suspend fun open(url: String, fileName: String): Boolean
 }
@@ -285,13 +355,25 @@ fun interface ExternalVideoPlayer {
 /** 片段下载面板与随机片段里的画面预览：一个缓存小、不自动播放的播放后端，加上它的画面表面。 */
 interface VideoPreviewSupport {
     /**
+     * 预览播放器能否原样交给应用内播放页继续播。为 true 时详情页接管同一个后端与取流会话，
+     * 不再重新打开文件；桌面端的预览后端由组合生命周期持有，暂不支持。
+     */
+    val supportsSeamlessHandoff: Boolean get() = false
+
+    /**
      * 返回的后端由调用方在离开组合时 release。
      *
      * [keyframeStart] 为 true 时从起点之前最近的关键帧起播，不精确定位：精确定位要从关键帧一路解码到起点，
      * 多读多解几秒。随机片段不在乎从哪一帧起；片段下载要按所选时刻预览，保持精确。
+     *
+     * [fullFeatured] 为 true 时按完整播放器配置创建后端（字幕、VR、解码档与正常缓存），
+     * 供需要把会话交给播放详情页的预览使用；信息流与片段预览保持默认的轻量配置。
      */
     @Composable
-    fun rememberPreviewBackend(keyframeStart: Boolean = false): PreviewBackend
+    fun rememberPreviewBackend(
+        keyframeStart: Boolean = false,
+        fullFeatured: Boolean = false,
+    ): PreviewBackend
 
     @Composable
     fun Surface(backend: PreviewBackend, modifier: Modifier)

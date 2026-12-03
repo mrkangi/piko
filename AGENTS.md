@@ -16,6 +16,8 @@ Piko 是 PikPak 的第三方跨平台客户端。Android、Windows、macOS 与 L
 | `cli/AGENTS.md` | 开发用命令行工具 `piko-cli` |
 | `shots/AGENTS.md` | 无头截图与自适应交互回归工具 `:shots` |
 
+跨模块的实现细节与踩坑记录另见 `docs/development/vr-playback.md`（VR 播放、mpv 用户着色器与拖动视角）与 `docs/development/local-build-notes.md`（特定开发机的镜像、JDK 25 与 SDK 复合构建限制，CI 不受影响）。
+
 ## 常用命令
 
 ```bash
@@ -31,11 +33,18 @@ Piko 是 PikPak 的第三方跨平台客户端。Android、Windows、macOS 与 L
 ./gradlew :desktopApp:createReleaseDistributable  # 构建桌面 Release 镜像（ProGuard + AOT 训练），暴露 keep 规则遗漏
 gh workflow run test.yml -f desktop=true          # 手动触发全量 CI 测试（含 Windows、macOS、Linux 安装与更新冒烟）
 gh workflow run release.yml -f version=9.9.9      # 发版演练：完整执行测试、构建与产物汇总，不创建 Release
+git tag test-20261111-vr && git push origin test-20261111-vr  # 日常 test 包：默认只打 Android 并自动建 Pre-release
+git tag test-20261111-vr-desktop && git push origin test-20261111-vr-desktop  # 同上，额外包含 Windows x64 / macOS / Linux
+gh workflow run build.yml -f version=9.9.9 -f suffix=vr        # 只出产物、不建 Release，产物在 Actions Artifacts
 ```
 
 `./gradlew :desktopApp:run` 直接从 `build/classes` 加载类文件；桌面开发版运行期间若重新编译其已加载的模块，运行中的进程会在下一次类加载时抛出 `NoClassDefFoundError`。重新编译前须先终止桌面开发版进程，编译完成后可在后台重新启动 `:desktopApp:run`；关闭用户系统中已安装的正式版 Piko 前仍须先征得用户确认。
 
 修改 `shared` 或 `ui` 后必须同时执行 `:app:compileDebugKotlin` 与 `:desktopApp:compileKotlinDesktop` 验证双端编译：`ui` 在桌面端与 Android 端链接的 Material 3 版本不同（详见 `desktopApp/AGENTS.md`），同一处 API 调用可能仅在其中一端编译失败。
+
+当前 Orca 开发容器的 JDK/SDK 路径、Gradle 镜像、pikpak-kotlin 复合构建以及近期应用锁改动踩过的坑，统一记录在 `docs/development/agent-pitfalls.md`；换机器或升级工具链后先核对该文件。
+
+正式发版、test 包、手动构建、产物命名以及 Actions 422 的处置方式见 `docs/development/packaging.md`。
 
 应用版本号读取环境变量 `PIKO_VERSION_NAME` 与 `PIKO_VERSION_CODE`，本地未设置时自动回退至默认值，无需额外配置。
 
@@ -45,7 +54,7 @@ gh workflow run release.yml -f version=9.9.9      # 发版演练：完整执行�
 
 - **本地复合构建联调**：在本仓库 `local.properties` 中配置 `pikpak.sdk.dir=../pikpak-kotlin`，`settings.gradle.kts` 即通过 Gradle Composite Build 将依赖替换为该目录源码，修改 SDK 后下次编译直接生效，无需发布 SNAPSHOT 或修改版本号。SDK 目录下的 `local.properties` 须包含 `sdk.dir`（供复合构建中的 Android 插件定位 SDK）。两仓库的 Kotlin、AGP 与 Gradle 版本必须保持一致，否则 AGP 无法匹配两侧 Android 变体而直接解析失败。
 - **禁止使用 `mavenLocal`**：`publishToMavenLocal` 在未修改版本号时会覆盖本机缓存中的已发布正式版构件。
-- **发布节奏与命名空间配额**：Maven Central 对命名空间按月限制发版次数（`io.github.nihildigit` 配额为每月 11 次发版、5,460 个文件；2026 年 9 月曾因发布 18 版超限）。日常 SDK 改动累积在 SDK 仓库的 `main` 分支，`test.yml` 默认检出 SDK 的 `main` 分支执行复合构建，使 Piko 主干可直接使用尚未发版的 SDK 能力；`release.yml` 则严格拉取 `libs.versions.toml` 中锁定的已发布正式版。发布 Piko 前须先发布 SDK，待 `repo1.maven.org` 可解析新版本后再更新 Piko 依赖版本并打 tag。
+- **发布节奏与命名空间配额**：Maven Central 对命名空间按月限制发版次数（`io.github.nihildigit` 配额为每月 11 次发版、5,460 个文件；2026 年 9 月曾因发布 18 版超限）。日常 SDK 改动累积在 SDK 仓库的 `main` 分支，`test.yml` 默认检出 SDK 的 `main` 分支执行复合构建，使 Piko 主干可直接使用尚未发版的 SDK 能力；上游 `release.yml` 严格拉取 `libs.versions.toml` 中锁定的已发布正式版。fork 正式 tag（`v*-fork.*`）因依赖尚未发布的 SDK 能力，改用固定 `PIKPAK_SDK_REF` 源码构建，避免 SDK 3.x 传输层改动破坏可重复构建。发布上游 Piko 前仍须先发布 SDK，待 `repo1.maven.org` 可解析新版本后再更新 Piko 依赖版本并打 tag。
 
 ## 发版与多语言更新日志
 
@@ -61,7 +70,7 @@ gh workflow run release.yml -f version=9.9.9      # 发版演练：完整执行�
 
 ### 测试、构建来源证明与草稿公开
 
-1. `release.yml` 通过前置校验后，首先调用 `test.yml` 在真实系统环境运行全套单元测试与安装包冒烟测试（含 Windows、macOS、Linux 全新安装与应用内更新，固定使用已发布的 SDK）。修改发版脚本或工作流后，须先通过 `gh workflow run release.yml -f version=9.9.9` 执行一次演练（完整运行测试、打包与汇总并保留 workflow 产物，跳过创建 Release 与构建来源证明）。
+1. `release.yml` 通过前置校验后，首先调用 `test.yml` 在真实系统环境运行单元测试与安装包冒烟测试（含 Windows、macOS、Linux 全新安装与应用内更新；上游 tag 固定使用已发布的 SDK，fork tag 使用固定 SDK 源码，并跳过托管 runner 上偶发超时的桌面安装冒烟）。修改发版脚本或工作流后，须先通过 `gh workflow run release.yml -f version=9.9.9` 执行一次演练（完整运行测试、打包与汇总并保留 workflow 产物，跳过创建 Release 与构建来源证明）。
 2. 全量测试通过后，Android、Windows（x64、arm64）、macOS（arm64）与 Linux（x64）并行构建正式包并执行 JVM 字节码校验（`VerifyClasses.java`），汇总至 `release` job 生成 Windows zstd 差分包、计算 `SHA256SUMS.txt`、生成 `release.json`，并出具两份构建来源证明：GitHub 原生 `attest-build-provenance` 与隔离上下文 `slsa-github-generator` 生成的 SLSA Build L3 证明（`multiple.intoto.jsonl`）。
 3. `release` job 将 `# zh-Hans` 段落拼接在 `.github/release-notes.md`（自 `## 下载` 起的设备附件表与校验说明）之前作为 GitHub Release 页面正文，同时将 `zh-Hans` 写入 `release.json` 的 `body` 字段，并将全部五种语言写入 `release.json` 的 `localized_notes` 字段，最终创建**草稿（Draft）** Release。草稿对 `releases/latest` 不可见，应用内更新在草稿公开前不会触发提示。应用内更新弹窗读取 GitHub Release 正文时在 `## 下载` 处截断（`GithubReleases.kt` 的 `updateNotesOf`，由 `ReleaseNotesTest` 守护），修改该标题须同步更新代码与模板；客户端同时按 `PikoLocale.effectiveLanguage` 优先展示匹配语言的更新说明（详见 `shared/src/commonMain/kotlin/dev/piko/shared/update/AGENTS.md`）。
 4. 核对草稿附件与正文无误后，执行 `gh release edit <tag> --draft=false` 正式公开。按 tag 查询的 GitHub REST 接口不返回草稿；若 `gh` 按 tag 无法定位草稿，可通过 `gh api repos/NihilDigit/piko/releases` 列表接口按 `tag_name` 取得 Release ID。若需手动执行 `gh release edit --notes-file` 修改正文，必须先读回原正文再写入，因为 `--notes-file` 会整段替换正文，直接覆盖会导致附件表丢失。
@@ -115,6 +124,7 @@ MetaTube 地址与访问令牌经 `MetaTubeSync` 使用账号密码派生的密�
 
 - **仓库与工作区切换**：`PikoDriveRepository.enterAccount` 切换文件索引、列表缓存、本地树快照与撤销日志；`AccountPresentationStores` 与 `AccountExecutionScopes` 按账号隔离工作区 ViewModel、导入草稿、查重会话与执行作用域，旧工作区释放时不得覆盖新账号的 `SaveTargetBinding`。根目录清单缓存与在途写事务固定绑定发起时的 `PikPakClient` 实例。
 - **进程级会话与窗口清理**：服务端解压、片段截取、归档等进程级会话以及桌面端独立播放器窗口、独立信息流窗口统一通过 `launchOnAccountLeave` 在主线程终止（`PikoServices` 与桌面 `Main.kt`）。后台下载任务携带 `account` 字段，切离账号时自动暂停该账号任务；任务页与任务入口徽标/速率仅统计当前账号的下载、上传与离线任务（`TransfersState`、`TransferActivity`），切回原账号后原任务仍可见并可继续。
+- **局域网配对按账号隔离**：`LanPeer` 与 `LanHostToken` 必须携带 `account`，host 鉴权只认当前账号的令牌；旧版本没有账号字段的配对由升级后第一个登录账号接管。
 - **主界面重建与缓存键隔离**：切换账号时 `PikoApp` 根状态整体重建，挂起的信息流、临时定位标签、浮窗位置等界面态随之重置；是否按设备开关自动重开信息流由 `ClipFeedSession.reopensFor` 判定，切换至另一账号时不自动打开。缓存目录中所有按账号落盘的文件键名必须包含账号标识：文件标签、固定标签账本（`pinned-tabs-`）、列表缓存、最近访问、来源账本（`sources-`）、归档目录表（`vault-trees-`）、归档星标表（`vault-stars-`）、本地文件树快照及信息流队列（`clip-feed-<账号>-<文件夹>`，因各账号根目录 ID 均为空串，仅凭文件夹 ID 会导致跨账号串数据）。待延迟写盘的数据在切号时立即向原账号落盘，不丢弃。记忆网盘文件夹 ID 的进程级对象（如 `PreviewTempFolder` 的 `Piko-Temp`）与偏好（`AccountScopedPreferences` 中的快速访问、最近移动目标，旧平台偏好值原样保留并记录接管账号以防同机旧版将空值同步回云端）均按账号隔离。
 - **`.piko/` 同步校验与机密保管**：`DriveSettingsStore` 执行设置、固定标签账本、归档目录表、归档星标表、来源账本与压缩包密码同步时，每一步读写前均核对当前活动账号仍为发起同步的账号，若已切号则立即中止本轮同步。压缩包密码经进程唯一的 `ArchivePasswordVault`（`PikoServices.archivePasswords`）按账号读写（1.1.0 单账号时期的全局明文表由升级后首个登录账号迁入并删除，开发期设备级密文不迁移）。账号会话与密码合并后交由平台机密存储保管（桌面端细节见 `shared/src/desktopMain/kotlin/dev/piko/shared/auth/AGENTS.md`）；退出登录仅注销当前账号并切换至最近使用的另一账号，系统钥匙串暂时锁定无法读取密码时按无保存密码处理，不视为已退出登录。
 
@@ -155,7 +165,7 @@ MetaTube 地址与访问令牌经 `MetaTubeSync` 使用账号密码派生的密�
 - **Android 端**：采用预编译的 `dev.jdtech.mpv:libmpv`，适配层为 `MpvPlaybackBackend` 与 `MpvVideoSurface`，以应用内压栈页 `VideoPlayerHost.InApp` 承载，系统亮度、媒体音量、屏幕方向与系统栏控制位于 `PlayerSystemControls`。（不使用 MediaMP 的 Android mpv 后端：其 Compose 渲染表面为空实现且未发布 `.so` 原生库。）
 - **桌面端**：采用 MediaMP 0.5.0 的 mpv 后端（`MediampPlaybackBackend`），利用其 D3D11 零拷贝接入 Skia 的硬件渲染表面，以独立窗口 `VideoPlayerWindow`（`VideoPlayerHost.Detached`）承载，支持边播放边浏览网盘。
 - **取流策略与选集**：`PlayerScreenState` 按 `本地已完成副本 → 本机回环 HTTP 代理 → 新取直链 → 转码流` 顺序尝试，仅在首帧渲染前失败才降级至下一来源，播放中途断流按退避策略重连；续播进度每 5 秒落盘，播至片尾归零。选集列表由文件名解析器划分为作品与分区（`buildPlaylist`），上一集、下一集与自动连播不跨分区；解析总开关关闭时退回按文件名自然排序（`buildRawPlaylist`）。
-- **本机回环代理与自适应传输（`pikpak-kotlin 2.4.1+`）**：所有网盘媒体流（含外挂字幕）均经 `shared/.../media/proxy/` 暴露为 `http://127.0.0.1` 的 HTTP Range 地址，直链过期重取、连接预算与分块预读均由 SDK 的 `PikPakFileHandle` / `PikPakStreamReader` 管理。同一 handle 派生的多个 reader 共享块缓存并各自维护独立游标，mpv 拖动定位时新旧连接重叠或交错较差的 MP4 前后跳读均互不取消。SDK 2.4.1+ 将 HTTP Range 网络流跨度与常驻内存解耦（受 `transportMemoryBudgetBytes` 约束，桌面端按最大堆的 1/8 限制在 `128~512 MiB`，Android 端响应 `onTrimMemory` 动态收缩），支持子块前缀即刻交付、多工作协程公平份额跨度、尾部块拆分以及播放缓冲头部救援（`reportPlaybackBuffer`）。关闭或切换播放源前必须调用 `PlaybackBackend.stopAndAwaitIdle()` 排空 mpv 异步输入线程，随后再关闭回环代理会话，防止底层在流关闭后继续读取引发卡顿或异常。
+- **本机回环代理与自适应传输（`pikpak-kotlin 2.4.1+`）**：所有网盘媒体流（含外挂字幕）均经 `shared/.../media/proxy/` 暴露为 `http://127.0.0.1` 的 HTTP Range 地址，直链过期重取、连接预算与分块预读均由 SDK 的 `PikPakFileHandle` / `PikPakStreamReader` 管理。同一 handle 派生的多个 reader 共享块缓存并各自维护独立游标，mpv 拖动定位时新旧连接重叠或交错较差的 MP4 前后跳读均互不取消。SDK 2.4.1+ 将 HTTP Range 网络流跨度与常驻内存解耦（受 `transportMemoryBudgetBytes` 约束，桌面端按最大堆的 1/8 限制在 `128~512 MiB`，Android 端响应 `onTrimMemory` 动态收缩），支持子块前缀即刻交付、多工作协程公平份额跨度、尾部块拆分以及播放缓冲头部救援（`reportPlaybackBuffer`）。`ProxySession.pump` 已声明 `Content-Length` 后，底层单次提前 EOF / 瞬断必须先在原位置按 `200ms/500ms/1s/2s` 退避重连，不得直接把半截响应当正常结束；只有连续失败才交给播放器重连（Jellyfin 等直连 HTTP 源同样适用）。关闭或切换播放源前必须调用 `PlaybackBackend.stopAndAwaitIdle()` 排空 mpv 异步输入线程，随后再关闭回环代理会话，防止底层在流关闭后继续读取引发卡顿或异常。
 
 ## 开源许可与贡献者协议
 

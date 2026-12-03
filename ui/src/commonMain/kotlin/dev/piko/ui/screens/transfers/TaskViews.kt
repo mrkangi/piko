@@ -26,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import dev.piko.shared.state.TransferKind
 import dev.piko.shared.state.TransfersState
 import dev.piko.ui.components.IslandHeaderSpace
 import dev.piko.ui.components.IslandTitle
@@ -39,6 +40,8 @@ internal fun RowScope.TaskIslandHeader(
     selectedCount: Int,
     actions: List<SheetAction>,
     inlineFilter: Boolean = true,
+    selectedKind: TransferKind = state.filter,
+    onSelectKind: (TransferKind) -> Unit = state::changeFilter,
 ) {
     if (selectedCount > 0) {
         TooltipIconButton(Icons.Outlined.Close, tr("取消选择", "Deselect", "選択を解除", "선택 해제", "取消選取"), state::clearSelection)
@@ -46,7 +49,11 @@ internal fun RowScope.TaskIslandHeader(
     IslandTitle(if (selectedCount > 0) tr("已选 $selectedCount 项", "${enCount(selectedCount, "item", "items")} selected", "$selectedCount 項目を選択中", "${selectedCount}개 선택됨", "已選 $selectedCount 項") else tr("任务", "Tasks", "タスク", "작업", "任務"))
     if (inlineFilter) {
         Spacer(Modifier.width(8.dp))
-        TaskKindFilter(state)
+        TaskKindFilter(
+            state = state,
+            selectedKind = selectedKind,
+            onSelectKind = onSelectKind,
+        )
     }
     IslandHeaderSpace()
     if (inlineFilter && selectedCount == 0 && (state.downloadSpeed > 0 || state.uploadSpeed > 0 || state.downloadEtaSeconds != null)) {
@@ -77,7 +84,11 @@ internal fun RowScope.TaskIslandHeader(
 }
 
 @Composable
-internal fun TaskIslandSubHeader(state: TransfersState) {
+internal fun TaskIslandSubHeader(
+    state: TransfersState,
+    selectedKind: TransferKind = state.filter,
+    onSelectKind: (TransferKind) -> Unit = state::changeFilter,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -89,6 +100,8 @@ internal fun TaskIslandSubHeader(state: TransfersState) {
         TaskKindFilter(
             state = state,
             compact = true,
+            selectedKind = selectedKind,
+            onSelectKind = onSelectKind,
             modifier = Modifier.weight(1f),
         )
         if (state.downloadSpeed > 0 || state.uploadSpeed > 0 || state.downloadEtaSeconds != null) {

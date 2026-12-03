@@ -15,7 +15,10 @@ import dev.piko.shared.media.PikoMediaRepository
 import dev.piko.shared.media.PlayableMediaInfo
 import dev.piko.shared.media.PlayableMediaKind
 import dev.piko.shared.media.PreparedPlayback
+import dev.piko.shared.media.TRANSCODE_GONE_MESSAGE
 import dev.piko.shared.media.bestTranscodeName
+import dev.piko.shared.media.playbackQualityHeight
+import dev.piko.shared.media.playbackQualityOptions
 import dev.piko.shared.media.transcodeName
 import dev.piko.shared.media.proxy.ProxyStream
 import kotlinx.coroutines.CancellationException
@@ -47,6 +50,18 @@ import kotlin.time.TimeSource
  * 控件与画面表面各端自己做，这里只暴露控件需要的纯数据与动作，让控件保持无状态。
  * 形状与 DriveScreenState 相同：Compose State、派生值走 derivedStateOf、一次性提示走 [messages]。
  */
+
+/**
+ * 预览播放器已经打开的会话。详情页接管时不再准备取流或调用 [PlaybackBackend.open]，
+ * 直接沿用同一个后端、代理连接与画面进度。
+ */
+data class AdoptedPlayback(
+    val prepared: PreparedPlayback?,
+    val mediaInfo: PlayableMediaInfo?,
+    val localPath: String?,
+    val usingProxy: Boolean,
+)
+
 class PlayerScreenState(
     private val repository: PikoMediaRepository,
     private val backend: PlaybackBackend,
@@ -56,6 +71,8 @@ class PlayerScreenState(
     initialLocalPath: String? = null,
     /** 从这里开播，不查续播记录。随机片段里「看完整」从正在看的那一处接着放。 */
     initialStartMillis: Long? = null,
+    /** 预览播放器交出的现成会话；非 null 时跳过首次准备与 open。 */
+    initialAdopted: AdoptedPlayback? = null,
     /**
      * 这个文件在本机的完整副本，没有返回 null。[hint] 是调用方已知的路径，可能已被删除。
      * 分段下载的片段不算完整副本，由平台自己排除。
@@ -75,10 +92,26 @@ class PlayerScreenState(
 
     var isLocalPlayback by mutableStateOf(false)
         private set
+    /** 当前实际打开的本地副本路径；云端播放或本地副本已失效时为 null。 */
+    var localPlaybackPath by mutableStateOf<String?>(null)
+        private set
     var mediaInfo by mutableStateOf<PlayableMediaInfo?>(null)
         private set
     var isPreparing by mutableStateOf(true)
         private set
+
+    /** 当前文件的解码方式。设置页给的是默认值，这里可以按这个文件单独改，改完重开当前文件。 */
+    var decodeMode by mutableStateOf(backend.decodeMode)
+        private set
+
+    /** 可切换的解码方式；空表示这个后端不支持在播放中改，播放页不显示入口。 */
+    val decodeModeOptions: List<VideoDecodeMode> get() = backend.decodeModeOptions
+
+    /** VR 视角。后端不支持时恒为关闭，播放页不显示入口。 */
+    var vrMode by mutableStateOf(VrModeState())
+        private set
+
+    val supportsVrMode: Boolean get() = backend.supportsVrMode
 
     /** 退避重连或换源途中。期间不报错，否则每次重连都会闪一次失败卡片。 */
     var isRecovering by mutableStateOf(false)
@@ -87,6 +120,13 @@ class PlayerScreenState(
 
     /** 实际在放的变体，null 为原画。与用户所选不同之处在于它包含自动换上的转码流。 */
     private var activeQuality by mutableStateOf<String?>(null)
+
+    /**
+     * 正在切换到的清晰度，null 表示不在切换。播放器据此显示「正在切换到…」，
+     * 首帧出来后清空；切档失败也会清空，失败原因照常走 [errorMessage]。
+     */
+    var switchingQuality by mutableStateOf<String?>(null)
+        private set
 
     /** 本次从续播位置开始时非 null，5 秒后清掉；控件据此显示「从头播放」提示。 */
     var resumedFromMillis by mutableStateOf<Long?>(null)
@@ -122,10 +162,7 @@ class PlayerScreenState(
         if (isLocalPlayback || info == null || info.kind != PlayableMediaKind.Video) {
             emptyList()
         } else {
-            val variants = info.availableVariants
-                .map { it.mediaName.ifBlank { it.resolutionName } }
-                .filter { it.isNotBlank() }
-            if (variants.isEmpty()) emptyList() else (listOf(ORIGINAL_QUALITY) + variants).distinct()
+            info.playbackQualityOptions()
         }
     }
 
@@ -231,6 +268,10 @@ class PlayerScreenState(
     private var startedThisAttempt = false
     private var retryAttempt = 0
 
+    // 零拷贝硬解的出帧节奏观察，见 startDecodePacingWatch。切换过一次后不再重复触发
+    private var decodeWatchJob: Job? = null
+    private var decodeCompatTried = false
+
     // 出错瞬间后端的位置可能已经归零，重连与持久化都用这个
     private var lastKnownPositionMillis = 0L
     private var released = false
@@ -276,7 +317,21 @@ class PlayerScreenState(
                 applyTrackPreferences()
             }
         }
-        reload()
+        if (initialAdopted != null) adopt(initialAdopted) else reload()
+    }
+
+    private fun adopt(adopted: AdoptedPlayback) {
+        prepared = adopted.prepared
+        mediaInfo = adopted.mediaInfo
+        localPathHint = adopted.localPath ?: localPathHint
+        isLocalPlayback = adopted.localPath != null
+        localPlaybackPath = adopted.localPath
+        usingProxy = adopted.usingProxy
+        activeQuality = adopted.mediaInfo?.transcodeName
+        isPreparing = false
+        isRecovering = false
+        startedThisAttempt = true
+        lastKnownPositionMillis = backend.positionMillis.coerceAtLeast(0L)
     }
 
     fun selectAudioTrack(track: MediaTrack) {
@@ -438,6 +493,38 @@ class PlayerScreenState(
 
     fun setCropRegion(region: VideoCropRegion?) = backend.setCropRegion(region)
 
+    /** 应用 VR 视角。第一次开启时先退出框选填充，免得 mpv 的缩放叠在球面投影上。 */
+    fun updateVrMode(mode: VrModeState) {
+        if (!supportsVrMode) return
+        val next = mode.normalized()
+        if (next == vrMode) return
+        if (next.enabled && !vrMode.enabled) {
+            if (cropRegion != null) backend.setCropRegion(null)
+            if (aspectRatio == PlayerAspectRatio.RegionCrop) backend.setAspectRatio(PlayerAspectRatio.Fit)
+        }
+        vrMode = next
+        backend.setVrMode(next)
+    }
+
+    /**
+     * 拖动画面转视角。指针事件一帧可能来好几次，增量在状态持有者里同步累加，
+     * 不等重组，免得同一帧里的几次位移都以旧朝向为起点、只留下最后一次。
+     */
+    fun panVr(deltaYawRadians: Float, deltaPitchRadians: Float) =
+        updateVrMode(vrMode.panned(deltaYawRadians, deltaPitchRadians))
+
+    fun zoomVr(scale: Float) = updateVrMode(vrMode.zoomed(scale))
+
+    /** 只对当前文件生效，不动设置页的默认值。切档要重新打开文件，必有一瞬黑帧。 */
+    fun selectDecodeMode(mode: VideoDecodeMode) {
+        if (mode == decodeMode) return
+        decodeMode = mode
+        pendingStartMillis = currentPosition()
+        resetRecovery()
+        backend.setDecodeMode(mode)
+        reload()
+    }
+
     /** 播放详细信息面板的内容：从哪里读、哪一档，再加 mpv 读得到的编码与缓冲。面板开着时每秒取一次。 */
     fun stats(): List<PlaybackStatsSection> {
         // 走不走本机代理是实现细节，看的人只关心是不是在用流量
@@ -448,13 +535,15 @@ class PlayerScreenState(
     }
 
     fun selectQuality(quality: String) {
+        if (isLocalPlayback || quality !in qualityOptions || quality == currentQuality) return
         pendingStartMillis = currentPosition()
         requestedQuality = quality
+        switchingQuality = quality
         // 之后几集按这一档的画面高度挑，不照名字找：别的集未必有同名的一档，照名字找不到会退回原画
         sessionMaxHeight = if (quality == ORIGINAL_QUALITY) {
             0
         } else {
-            mediaInfo?.availableVariants?.firstOrNull { it.mediaName == quality || it.resolutionName == quality }?.video?.height
+            mediaInfo?.playbackQualityHeight(quality)
         }
         // 切清晰度是用户动作，不是故障：退避次数与换源进度都给新流重新算
         resetRecovery()
@@ -486,19 +575,27 @@ class PlayerScreenState(
         // 上一集最后不足一个上报间隔的进度，换片后就报不出去了，这里补一次
         if (startedThisAttempt && !isImage) {
             val previousFileId = this.fileId
-            scope.launch { runCatchingNonCancel { repository.reportPlay(previousFileId, previousPosition, previousDuration) } }
+            scope.launch { runCatchingNonCancel { repository.reportPlay(previousFileId, previousPosition, previousDuration, stopped = true) } }
         }
 
         this.fileId = fileId
         title = fileName
         localPathHint = localPath
+        localPlaybackPath = null
         mediaInfo = null
         activeQuality = null
         requestedQuality = null
+        switchingQuality = null
         pendingStartMillis = null
         lastKnownPositionMillis = 0L
         manualSubtitles = emptyList()
         pendingManualTitle = null
+        // 换片后视角回到正前方：上一集停在什么角度，对下一集多半没有意义
+        if (vrMode.enabled) {
+            val reset = vrMode.resetView()
+            vrMode = reset
+            backend.setVrMode(reset)
+        }
         resetRecovery()
         reload()
     }
@@ -520,6 +617,7 @@ class PlayerScreenState(
     fun useLocalCopy(path: String) {
         if (isLocalPlayback) return
         localPathHint = path
+        switchingQuality = null
         pendingStartMillis = currentPosition()
         resetRecovery()
         reload()
@@ -576,6 +674,7 @@ class PlayerScreenState(
         failure = null
         startedThisAttempt = false
         resumeTipJob?.cancel()
+        decodeWatchJob?.cancel()
         resumedFromMillis = null
         val oldStreams = detachPrepared()
         if (oldStreams.isNotEmpty()) {
@@ -608,6 +707,7 @@ class PlayerScreenState(
             val localPath = resolveLocalPath(fileId, repository.localPath(fileId) ?: localPathHint)
             if (localPath != null) {
                 isLocalPlayback = true
+                localPlaybackPath = localPath
                 usingProxy = false
                 activeQuality = null
                 PikoLog.i(TAG, "打开本地副本：${logFile(fileId, title)}")
@@ -615,6 +715,7 @@ class PlayerScreenState(
                 sessionSpeed?.let(backend::setSpeed)
             } else {
                 isLocalPlayback = false
+                localPlaybackPath = null
                 val prepareStarted = TimeSource.Monotonic.markNow()
                 val playback = repository.preparePlayback(fileId, requestedQuality, sessionMaxHeight ?: defaultMaxHeight()).getOrThrow()
                 val prepareMillis = prepareStarted.elapsedNow().inWholeMilliseconds
@@ -622,6 +723,8 @@ class PlayerScreenState(
                 playback.urgent = true
                 prepared = playback
                 mediaInfo = playback.info
+                // 高码率按实测平均字节速率加深缓冲；后端不支持时忽略
+                backend.tuneBuffering(playback.estimatedBytesPerSecond)
                 // 按实际打开的那一档标：没点选过时由设置的上限挑，点选的档位没有时 SDK 退回原画
                 activeQuality = playback.info.transcodeName
                 when (playback.info.kind) {
@@ -649,6 +752,7 @@ class PlayerScreenState(
             throw e
         } catch (e: Exception) {
             PikoLog.w(TAG, "取流失败：${logFile(fileId, title)}", e)
+            switchingQuality = null
             failure = dev.piko.shared.notice.PikoErrorMapper.failure(tr("播放", "Playback", "再生", "재생", "播放"), e)
             isPreparing = false
             // 这一轮连流都没拿到，退避到此为止，否则失败卡片会被加载态一直挡着
@@ -663,6 +767,18 @@ class PlayerScreenState(
                 if (!startedThisAttempt) PikoLog.d(TAG, "首帧就绪")
                 startedThisAttempt = true
                 isRecovering = false
+                switchingQuality?.let { target ->
+                    switchingQuality = null
+                    val switched = if (target == ORIGINAL_QUALITY) activeQuality == null else activeQuality == target
+                    _messages.tryEmit(
+                        if (switched) {
+                            tr("清晰度切换成功", "Quality switched", "画質を切り替えました", "화질 전환이 완료되었습니다", "畫質切換成功")
+                        } else {
+                            TRANSCODE_GONE_MESSAGE
+                        },
+                    )
+                }
+                startDecodePacingWatch()
                 // 出第一帧不代表故障过去了：流每次放几秒就断，立刻清零会无限重连。
                 // 稳定播放一段时间才把退避次数还原
                 stableJob?.cancel()
@@ -683,8 +799,65 @@ class PlayerScreenState(
         }
     }
 
+    /**
+     * 盯零拷贝硬解的出帧节奏。
+     *
+     * Android 的 `mediacodec` 把画面直接交给 Surface，帧何时上屏由解码器的输出队列决定；
+     * 部分机型或码流（B 帧多、VFR、23.976 一类非整数帧率）出帧不匀，表现就是一卡一卡，
+     * 但解码并不慢——统计里解码丢帧不涨，涨的是错时渲染/渲染延迟。
+     *
+     * 开播后观察一段时间，错时渲染占已解码帧的比例偏高就改用兼容硬解（`mediacodec-copy`：
+     * 仍是 SoC 硬解，帧拷回内存由播放器排帧）并从当前位置续播，只对本文件试一次。
+     */
+    private fun startDecodePacingWatch() {
+        if (decodeCompatTried || isLocalPlayback || isImage) return
+        decodeWatchJob?.cancel()
+        decodeWatchJob = scope.launch {
+            var baseErrors: Long? = null
+            var baseFrames: Long? = null
+            repeat(DECODE_WATCH_SAMPLES) {
+                delay(DECODE_WATCH_INTERVAL_MILLIS)
+                if (decodeCompatTried || isLocalPlayback || !startedThisAttempt) return@launch
+                // 只有零拷贝 mediacodec 需要盯；copy 与软解都由播放器自己排帧
+                if (backend.mpvProperty("hwdec-current")?.trim() != ZERO_COPY_HWDEC) return@launch
+                val mistimed = backend.mpvProperty("mistimed-frame-count")?.toLongOrNull()
+                val delayed = backend.mpvProperty("vo-delayed-frame-count")?.toLongOrNull()
+                if (mistimed == null && delayed == null) return@launch
+                val frames = backend.mpvProperty("estimated-frame-number")?.toLongOrNull() ?: return@launch
+                val errors = (mistimed ?: 0L) + (delayed ?: 0L)
+                val prevErrors = baseErrors
+                val prevFrames = baseFrames
+                if (prevErrors == null || prevFrames == null) {
+                    baseErrors = errors
+                    baseFrames = frames
+                    return@repeat
+                }
+                val deltaFrames = frames - prevFrames
+                // 样本太短，或刚 seek/重开过：把基准往前推，避免拿抖动期的计数下结论
+                if (deltaFrames < DECODE_WATCH_MIN_FRAMES) {
+                    baseErrors = errors
+                    baseFrames = frames
+                    return@repeat
+                }
+                val deltaErrors = (errors - prevErrors).coerceAtLeast(0L)
+                // 比例判据之外再留一个绝对量：帧数报不出来或帧率很低时，几十次错时也已经是肉眼可见的卡
+                if (deltaErrors * 100L / deltaFrames >= DECODE_WATCH_ERROR_PERCENT || deltaErrors >= DECODE_WATCH_MIN_ERRORS) {
+                    PikoLog.i(TAG, "零拷贝硬解出帧节奏不稳（错时/延迟 $deltaErrors/$deltaFrames 帧），改用兼容硬解续播")
+                    decodeCompatTried = true
+                    decodeMode = VideoDecodeMode.Compatible
+                    pendingStartMillis = currentPosition()
+                    resetRecovery()
+                    backend.preferCompatibleDecoding()
+                    reload()
+                }
+                return@launch
+            }
+        }
+    }
+
     private fun onPlaybackError(detail: String?) {
         stableJob?.cancel()
+        if (!startedThisAttempt) switchingQuality = null
         val safeDetail = detail?.takeUnless { dev.piko.shared.data.LocalLocation.isLocal(fileId) }
         val message = safeDetail?.takeIf { it.isNotBlank() }?.let { tr("播放失败：$it", "Playback failed: $it", "再生に失敗しました：$it", "재생 실패: $it", "播放失敗：$it") } ?: tr("播放中断", "Playback interrupted", "再生が中断されました", "재생이 중단되었습니다", "播放中斷")
         PikoLog.w(
@@ -767,7 +940,7 @@ class PlayerScreenState(
             // 离开播放器时补一次，否则最后不足 5 秒的进度会丢
             withContext(NonCancellable) {
                 persist(positionKey, lastKnownPositionMillis, durationMillis)
-                reportPlay(force = true)
+                reportPlay(force = true, stopped = true)
             }
         }
     }
@@ -780,14 +953,14 @@ class PlayerScreenState(
      * 把进度报给 PikPak 的播放历史。要在出了第一帧之后、位置确实在走的时候才报：
      * 换片途中报出去的是上一个文件的位置。[force] 用于离开播放器，这时不看间隔。
      */
-    private suspend fun reportPlay(force: Boolean) {
+    private suspend fun reportPlay(force: Boolean, stopped: Boolean = false) {
         val id = fileId
         if (!startedThisAttempt || isImage || id.isBlank()) return
         val sameFile = id == lastReportedFileId
         if (!force && sameFile && lastReportedAt.elapsedNow() < PLAY_REPORT_INTERVAL) return
         lastReportedFileId = id
         lastReportedAt = TimeSource.Monotonic.markNow()
-        runCatchingNonCancel { repository.reportPlay(id, lastKnownPositionMillis, durationMillis) }
+        runCatchingNonCancel { repository.reportPlay(id, lastKnownPositionMillis, durationMillis, stopped) }
     }
 
     private suspend fun persist(key: String, positionMillis: Long, durationMillis: Long) {
@@ -880,6 +1053,15 @@ class PlayerScreenState(
         const val RESUME_TIP_MILLIS = 5_000L
         const val STABLE_PLAYBACK_MILLIS = 15_000L
         const val STOP_DRAIN_TIMEOUT_MILLIS = 350L
+
+        // 零拷贝硬解出帧节奏的观察窗口：连续 6 次、每次 2.5 秒，约 15 秒出结论
+        const val DECODE_WATCH_SAMPLES = 6
+        const val DECODE_WATCH_INTERVAL_MILLIS = 2_500L
+        const val DECODE_WATCH_MIN_FRAMES = 120L
+        const val DECODE_WATCH_ERROR_PERCENT = 5L
+        const val DECODE_WATCH_MIN_ERRORS = 40L
+        const val ZERO_COPY_HWDEC = "mediacodec"
+
         val RECOVERY_DELAYS_MILLIS = longArrayOf(500L, 1_500L, 4_000L)
         val retireScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }

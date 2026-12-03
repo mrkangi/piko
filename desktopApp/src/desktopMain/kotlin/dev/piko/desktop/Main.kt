@@ -9,6 +9,9 @@ import dev.piko.shared.i18n.tr
 
 import java.util.Locale
 import dev.piko.shared.i18n.PikoLocale
+import dev.piko.shared.lan.LanShareRepository
+import dev.piko.shared.lan.DesktopLanShareHost
+import dev.piko.shared.lan.UdpLanDiscovery
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -69,6 +72,11 @@ import dev.piko.shared.sync.JvmSyncCipher
 import dev.piko.shared.scrape.MetaTubeService
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import dev.piko.shared.jellyfin.JellyfinSettings
+import dev.piko.shared.jellyfin.createDesktopJellyfinRepository
+import dev.piko.shared.plex.PlexSettings
+import dev.piko.shared.plex.createPlexRepository
+import dev.piko.shared.plex.ZxingPlexQrEncoder
 import dev.piko.shared.data.PikoClientManager
 import dev.piko.shared.state.InstantSheetState
 import dev.piko.shared.state.TorrentMagnet
@@ -78,6 +86,9 @@ import dev.piko.shared.log.LogLevel
 import dev.piko.shared.log.PikoLog
 import dev.piko.shared.media.FileClipCache
 import dev.piko.shared.media.PikoMediaRepository
+import dev.piko.shared.media.proxy.installHttpStreamSource
+import dev.piko.shared.smb.SmbFileAccess
+import dev.piko.shared.webdav.WebDavFileAccess
 import dev.piko.shared.memory.PikoMemoryGovernor
 import dev.piko.shared.memory.cacheBudget
 import dev.piko.shared.net.PikoProxySelector
@@ -245,7 +256,7 @@ fun main(args: Array<String>) {
         }
         val videoPlayer = remember {
             VideoPlayerHost.Detached(
-                open = { players += it },
+                open = { players += it; true },
                 openClipFeed = {
                     clipFeed = it
                     clipFeedRaises++
@@ -296,7 +307,9 @@ fun main(args: Array<String>) {
             if (!isInBackground) manualTraySession = false
         }
         LaunchedEffect(isInBackground, manualTraySession, keepSessionAlive, closeToTray, hasDetachedWindows) {
-            if (isInBackground && !manualTraySession && !(closeToTray && isTraySupported) && !keepSessionAlive && !hasDetachedWindows && !services.hasBackgroundWork() && !services.hasDesktopResumeContext()) quitNow()
+            if (isInBackground && !manualTraySession && !(closeToTray && isTraySupported) && !keepSessionAlive && !hasDetachedWindows &&
+                !services.hasBackgroundWork() && !services.hasDesktopResumeContext()
+            ) quitNow()
         }
         // 更新脚本等本进程退出后才替换文件。下载会被中断，更新对话框已先征得用户同意
         LaunchedEffect(Unit) {
@@ -632,8 +645,9 @@ private fun createServices(settings: DesktopSettingsStore, preferences: DesktopP
     // 进程级作用域，与 Android 的 appScope 对应：下载与会话刷新不随某个窗口的组合结束
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val desktopTransportBudget = (Runtime.getRuntime().maxMemory() / 8L).coerceAtMost(512L * 1024 * 1024)
+    val sessionStore = desktopSessionStore()
     val clientManager = PikoClientManager(
-        sessionStore = desktopSessionStore(),
+        sessionStore = sessionStore,
         scope = appScope,
         transportMemoryBudgetBytes = PikoMemoryGovernor.Shared.policy.value.cacheBudget(desktopTransportBudget),
     )
@@ -654,9 +668,32 @@ private fun createServices(settings: DesktopSettingsStore, preferences: DesktopP
         preferences,
         clipCache = FileClipCache(PikoHome.root.resolve("cache/clip-cache").toFile()),
     )
+    mediaRepository.installHttpStreamSource()
     val cacheStore = FilePikoCacheStore(
         PikoHome.root.resolve("cache").toString(),
         jsonCodec = Json { ignoreUnknownKeys = true }.streamingCodec(),
+    )
+    val lanPlatform = System.getProperty("os.name").orEmpty()
+    val pikoVersion = System.getProperty("jpackage.app-version") ?: "dev"
+    val lanDeviceName = "$lanPlatform · Piko $pikoVersion"
+    val clientDeviceId = runBlocking { preferences.loadOrCreateClientDeviceId() }
+    val jellyfin = createDesktopJellyfinRepository(
+        settings = JellyfinSettings(preferences, appScope),
+        secrets = sessionStore,
+        scope = appScope,
+        clientVersion = pikoVersion,
+        deviceName = lanDeviceName,
+        deviceId = clientDeviceId,
+    )
+    val plex = createPlexRepository(
+        http = HttpClient(OkHttp),
+        settings = PlexSettings(preferences, appScope),
+        secrets = sessionStore,
+        scope = appScope,
+        clientVersion = pikoVersion,
+        deviceName = lanDeviceName,
+        deviceId = clientDeviceId,
+        platform = lanPlatform,
     )
     return PikoServices(
         platformPreferences = preferences,
@@ -673,6 +710,16 @@ private fun createServices(settings: DesktopSettingsStore, preferences: DesktopP
         ),
         uploadSources = DesktopPikoUploadSources(),
         localFileAccess = { changed -> DesktopLocalFileAccess(appScope, changed) },
+        smbFileAccess = SmbFileAccess { mount ->
+            sessionStore.loadLocalMountPassword(mount.account, mount.mountId)
+        },
+        webDavFileAccess = WebDavFileAccess({ HttpClient(OkHttp) }) { mount ->
+            sessionStore.loadLocalMountPassword(mount.account, mount.mountId)
+        },
+        localMountSecrets = sessionStore,
+        jellyfin = jellyfin,
+        plex = plex,
+        plexQrEncoder = ZxingPlexQrEncoder,
         cacheStore = cacheStore,
         treeDatabaseFactory = dev.piko.shared.data.DesktopPikoTreeDatabaseFactory(),
         syncCipher = JvmSyncCipher(),
@@ -688,6 +735,22 @@ private fun createServices(settings: DesktopSettingsStore, preferences: DesktopP
                 }
             }
         },
+        deviceName = lanDeviceName,
+        platformName = lanPlatform,
+        lanSharesFactory = { settings, scope ->
+            LanShareRepository(
+                http = HttpClient(OkHttp),
+                settings = settings,
+                scope = scope,
+                clientDeviceId = { preferences.loadOrCreateClientDeviceId() },
+                clientName = { lanDeviceName },
+                clientPlatform = lanPlatform,
+            )
+        },
+        lanShareHostFactory = { repository, hostPreferences, settings, name ->
+            DesktopLanShareHost(repository, hostPreferences, settings, name, lanPlatform, appScope)
+        },
+        lanDiscovery = UdpLanDiscovery(),
     )
 }
 

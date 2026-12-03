@@ -13,7 +13,10 @@ class DriveRepository(
     preferences: dev.piko.data.auth.PikoUserPreferences? = null,
     cacheStore: dev.piko.shared.data.PikoCacheStore? = null,
     treeDatabaseFactory: dev.piko.shared.data.PikoTreeDatabaseFactory? = null,
-) : PikoDriveRepository(clientManager, preferences, cacheStore, treeDatabaseFactory) {
+    lanShares: dev.piko.shared.lan.LanShareRepository? = null,
+    jellyfin: dev.piko.shared.jellyfin.JellyfinRepository? = null,
+    plex: dev.piko.shared.plex.PlexRepository? = null,
+) : PikoDriveRepository(clientManager, preferences, cacheStore, treeDatabaseFactory, lanShares, jellyfin, plex) {
     fun getFolderMeaningless(folderId: String): Boolean? = folderMeaningless(folderId)
     fun getAllCachedFolderMeaningless(): Map<String, Boolean> = folderMeaninglessCache.toMap()
 

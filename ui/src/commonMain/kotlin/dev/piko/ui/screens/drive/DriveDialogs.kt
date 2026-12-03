@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.piko.data.repository.PathBreadcrumb
 import dev.piko.data.repository.isPreviewableImage
+import dev.piko.data.repository.isPlayableVideo
 import dev.piko.shared.data.PikoDriveRepository
 import dev.piko.shared.data.isDriveFolderId
 import dev.piko.shared.download.PikoDownloadCoordinator
@@ -39,6 +40,7 @@ import dev.piko.shared.state.FolderVaultSession
 import dev.piko.ui.LocalPikoServices
 import dev.piko.ui.components.CopyTargetDialog
 import dev.piko.ui.components.FileNameField
+import dev.piko.ui.components.LocalPointerSource
 import dev.piko.ui.components.MoveTargetDialog
 import dev.piko.ui.components.PikoDialog
 import dev.piko.ui.components.PikoDialogConfirm
@@ -51,6 +53,7 @@ import dev.piko.ui.components.driveNameHint
 import dev.piko.ui.components.isUnfixableDriveName
 import dev.piko.ui.components.previewImageCoverUrl
 import dev.piko.ui.components.submitDriveName
+import dev.piko.ui.components.withSelectAction
 import dev.piko.ui.i18n.stringResource
 import dev.piko.ui.resources.Res
 import dev.piko.ui.resources.common_cancel
@@ -232,6 +235,10 @@ internal fun DriveSheetHost(
     addressBar: @Composable () -> Unit,
     itemActionsOf: (FileStat) -> List<SheetAction>,
     selectionActionsOf: (List<FileStat>) -> List<SheetAction>,
+    isSpoilerBlurEnabled: Boolean,
+    onOpenItem: (FileStat) -> Unit,
+    onOpenVideo: (FileStat, Long) -> Unit,
+    onEnterSelection: (FileStat) -> Unit,
     onCopySource: (FileStat) -> Unit,
     onUpdateFolderStack: (List<PathBreadcrumb>) -> Unit,
     onOpenFromMap: (List<PathBreadcrumb>, FileStat) -> Unit,
@@ -259,18 +266,47 @@ internal fun DriveSheetHost(
         }
         is DriveSheet.SingleItemActions -> {
             val target = sheet.file
+            val select = if (LocalPointerSource.current.isTouchLike && !state.isSelectionMode) {
+                {
+                    onDismissSheet()
+                    onEnterSelection(target)
+                }
+            } else {
+                null
+            }
             FileActionsSheet(
                 name = state.itemName(target),
                 locationLabel = rowNotes[target.id],
                 folderUsage = remember(target.id, inTrash) {
                     if (target.isFolder && !inTrash && isDriveFolderId(target.id)) driveRepo.folderUsage(target.id) else null
                 },
-                actions = itemActionsOf(target),
+                actions = withSelectAction(itemActionsOf(target), select),
                 onDismiss = onDismissSheet,
                 onCopySource = {
                     onDismissSheet()
                     onCopySource(target)
                 },
+            )
+        }
+        is DriveSheet.FilePreview -> {
+            val target = sheet.file
+            val select = if (LocalPointerSource.current.isTouchLike && !state.isSelectionMode) {
+                { onEnterSelection(target) }
+            } else {
+                null
+            }
+            val isBlurred = isSpoilerBlurEnabled &&
+                !target.isFolder &&
+                (target.isPlayableVideo() || target.isPreviewableImage()) &&
+                target.id !in state.revealedFileIds
+            FilePreviewSheet(
+                name = state.itemName(target),
+                locationLabel = rowNotes[target.id],
+                actions = withSelectAction(itemActionsOf(target), select),
+                isBlurred = isBlurred,
+                onDismiss = onDismissSheet,
+                onOpen = { onOpenItem(target) },
+                onOpenVideo = { startMillis -> onOpenVideo(target, startMillis) },
             )
         }
         DriveSheet.MobileGoToPath -> {

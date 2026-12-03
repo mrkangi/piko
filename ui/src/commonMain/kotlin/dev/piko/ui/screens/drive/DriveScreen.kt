@@ -1,12 +1,21 @@
 package dev.piko.ui.screens.drive
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Checklist
+import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.CreateNewFolder
+import androidx.compose.material.icons.outlined.DriveFolderUpload
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Unarchive
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -14,6 +23,8 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -25,9 +36,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.backhandler.BackHandler
 import androidx.compose.ui.focus.FocusRequester
@@ -37,6 +50,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isBackPressed
 import androidx.compose.ui.input.pointer.isForwardPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
@@ -47,6 +61,7 @@ import dev.piko.data.repository.PathBreadcrumb
 import dev.piko.data.repository.isPlayableVideo
 import dev.piko.data.repository.isPreviewableImage
 import dev.piko.shared.data.ArchiveEntryId
+import dev.piko.shared.data.DeviceLocation
 import dev.piko.shared.data.DriveClipboard
 import dev.piko.shared.data.DriveLibrary
 import dev.piko.shared.data.LastFolderStack
@@ -56,6 +71,8 @@ import dev.piko.shared.data.ScrollAnchor
 import dev.piko.shared.data.isExtractableArchive
 import dev.piko.shared.data.isImportPreview
 import dev.piko.shared.data.isLocal
+import dev.piko.shared.data.isNetworkMount
+import dev.piko.shared.data.isVirtual
 import dev.piko.shared.data.isVaulted
 import dev.piko.shared.download.DriveDownloadFolderSource
 import dev.piko.shared.i18n.enCount
@@ -80,6 +97,7 @@ import dev.piko.shared.state.GallerySession
 import dev.piko.shared.state.InstantSheetState
 import dev.piko.shared.upload.UploadSelection
 import dev.piko.shared.upload.isUploading
+import dev.piko.ui.CompactDockSnackbarClearance
 import dev.piko.ui.LocalPikoServices
 import dev.piko.ui.LocalRootSnackbar
 import dev.piko.ui.ObserveMessages
@@ -91,7 +109,14 @@ import dev.piko.ui.components.LocalPointerSource
 import dev.piko.ui.components.LocalShowExtensions
 import dev.piko.ui.components.PaletteItem
 import dev.piko.ui.components.PanelAnchor
+import dev.piko.ui.components.LanShareDialog
 import dev.piko.ui.components.SheetAction
+import dev.piko.ui.components.SmbMountDialog
+import dev.piko.ui.components.WebDavMountDialog
+import dev.piko.ui.components.JellyfinDialog
+import dev.piko.ui.components.PlexLoginDialog
+import dev.piko.ui.components.PlexManageDialog
+import dev.piko.ui.components.MountChooserDialog
 import dev.piko.ui.components.pageFocusTarget
 import dev.piko.ui.components.previewImageCoverUrl
 import dev.piko.ui.components.rememberDownloadLauncher
@@ -102,6 +127,7 @@ import dev.piko.ui.screens.instant.DiscardAddLinkLabel
 import dev.piko.ui.screens.instant.InstantSheetContent
 import dev.piko.ui.screens.instant.rememberDiscardAddLink
 import dev.piko.ui.screens.instant.summary
+import dev.piko.ui.theme.LocalFramed
 import dev.piko.ui.theme.frame
 import dev.piko.ui.workbench.LocalFileWorkspace
 import dev.piko.ui.workbench.LocalTaskSlot
@@ -163,7 +189,7 @@ private class DriveViewEvents(
     val onFeedShownChange: ((Boolean) -> Unit)?,
     val onOpenSelectedFeed: ((List<FileStat>) -> Unit)?,
     val onResumeFeed: (() -> Unit)?,
-    val onNavigateToPlayer: (FileStat, List<FileStat>) -> Unit,
+    val onNavigateToPlayer: (FileStat, List<FileStat>, Long?) -> Unit,
     val onOpenTransfers: () -> Unit,
     val onPickFiles: () -> Unit,
     val onPickFolder: () -> Unit,
@@ -171,6 +197,7 @@ private class DriveViewEvents(
     val onOpenAddLink: () -> Unit,
     val onOpenMobileGoToPath: () -> Unit,
     val onOpenSingleItemSheet: (FileStat) -> Unit,
+    val onOpenFilePreview: (FileStat) -> Unit,
     val onOpenSelectionSheet: () -> Unit,
     val onDismissSheet: () -> Unit,
     val onSelectViewMode: (DriveViewMode) -> Unit,
@@ -205,6 +232,12 @@ private class DriveViewEvents(
     val onTogglePinFolder: (FileStat) -> Unit,
     val onRevealLocalInFileManager: (String) -> Unit,
     val onUnmountLocalFolder: (String) -> Unit,
+    val onUnmountJellyfinServer: (String) -> Unit,
+    val onUnmountPlexServer: (String) -> Unit,
+    val onRemovePlexAccount: (String) -> Unit,
+    val onManagePlex: () -> Unit,
+    val onScanJellyfinLibrary: (String, String) -> Unit,
+    val onScanPlexLibrary: (String, String) -> Unit,
 )
 
 @Stable
@@ -236,7 +269,7 @@ fun DriveScreen(
     currentFolderId: String = "",
     currentFolderName: String = tr("我的网盘", "My drive", "マイドライブ", "내 드라이브", "我的雲端硬碟"),
     onNavigateToFolder: (folderId: String, folderName: String) -> Unit,
-    onNavigateToVideoPlayer: (file: FileStat, playlist: List<FileStat>) -> Unit,
+    onNavigateToVideoPlayer: (file: FileStat, playlist: List<FileStat>, startMillis: Long?) -> Unit,
     scrollToTopRequests: Int = 0,
     onOpenTransfers: () -> Unit = {},
     onOpenDuplicateReport: (() -> Unit)? = null,
@@ -430,10 +463,114 @@ fun DriveScreen(
     val pickFiles = platform.uploadPicker.rememberFilesLauncher { viewModel.upload(UploadSelection(files = it), latestActiveFolder) }
     val pickFolder = platform.uploadPicker.rememberFolderLauncher { viewModel.upload(UploadSelection(folders = listOf(it)), latestActiveFolder) }
     val pickLocalFolder = platform.rememberLocalFolderLauncher { path, name -> viewModel.completeLocalMount(path, name) }
-    val mountAction = pickLocalFolder?.let { launch ->
-        SheetAction(Icons.Outlined.Storage, tr("挂载本地文件夹", "Mount local folder", "ローカルフォルダーをマウント", "로컬 폴더 마운트", "掛載本機資料夾"), {
-            if (viewModel.beginLocalMount(latestActiveFolder.id)) launch()
-        }, group = ActionGroup.Create)
+    var showMountChooser by remember { mutableStateOf(false) }
+    var showSmbMount by remember { mutableStateOf(false) }
+    var showWebDavMount by remember { mutableStateOf(false) }
+    var showJellyfin by remember { mutableStateOf(false) }
+    var showPlex by remember { mutableStateOf(false) }
+    var showPlexManager by remember { mutableStateOf(false) }
+    val mountAction = SheetAction(
+        Icons.Outlined.Storage,
+        tr("挂载目录", "Mount folder", "フォルダーをマウント", "폴더 마운트", "掛載目錄"),
+        { showMountChooser = true },
+        group = ActionGroup.Create,
+    )
+    if (showMountChooser) {
+        MountChooserDialog(
+            onDismiss = { showMountChooser = false },
+            onLocalFolder = pickLocalFolder?.let { launcher ->
+                {
+                    showMountChooser = false
+                    if (viewModel.beginLocalMount(latestActiveFolder.id)) launcher()
+                }
+            },
+            onSmbShare = {
+                showMountChooser = false
+                showSmbMount = true
+            },
+            onWebDav = {
+                showMountChooser = false
+                showWebDavMount = true
+            },
+            onJellyfin = {
+                showMountChooser = false
+                showJellyfin = true
+            },
+            onPlex = {
+                showMountChooser = false
+                showPlex = true
+            },
+        )
+    }
+    if (showSmbMount) {
+        SmbMountDialog(
+            onDismiss = { showSmbMount = false },
+            onTest = viewModel::testSmb,
+            onMount = { info, name, password ->
+                viewModel.mountSmb(info, name, password)
+            },
+        )
+    }
+    if (showWebDavMount) {
+        WebDavMountDialog(
+            onDismiss = { showWebDavMount = false },
+            onTest = viewModel::testWebDav,
+            onMount = { info, name, password ->
+                viewModel.mountWebDav(info, name, password)
+            },
+        )
+    }
+    if (showJellyfin) {
+        JellyfinDialog(
+            onDismiss = { showJellyfin = false },
+            onLogin = { url, name, username, password ->
+                viewModel.loginJellyfin(url, name, username, password)
+            },
+        )
+    }
+    if (showPlex) {
+        val repo = driveRepo.plex
+        val qr = services.plexQrEncoder
+        if (repo != null) {
+            PlexLoginDialog(
+                repository = repo,
+                qrEncoder = qr,
+                onDismiss = { showPlex = false },
+                onAdded = { account ->
+                    val first = account.servers.firstOrNull()
+                    if (first != null) {
+                        state.restoreFolderStack(
+                            listOf(PikoDriveRepository.ROOT_BREADCRUMB, DeviceLocation.rootCrumb()),
+                        )
+                        state.highlight(setOf(dev.piko.shared.data.PlexLocation(first.mountId).id))
+                    }
+                },
+            )
+        }
+    }
+    if (showPlexManager) {
+        val repo = driveRepo.plex
+        if (repo != null) {
+            val accounts by repo.accounts.collectAsStateWithLifecycle()
+            PlexManageDialog(
+                accounts = accounts,
+                onDismiss = { showPlexManager = false },
+                onRemoveAccount = viewModel::removePlexAccount,
+                onRemoveServer = viewModel::removePlexServer,
+                onRefreshAccount = { accountUuid ->
+                    scope.launch {
+                        repo.refreshAccount(accountUuid)
+                            .onFailure { snackbarHostState.showSnackbar(it.message ?: tr("刷新 Plex 服务器失败", "Failed to refresh Plex servers", "Plex サーバーの更新に失敗しました", "Plex 서버 새로 고침에 실패했습니다", "重新整理 Plex 伺服器失敗")) }
+                    }
+                },
+                onSwitchProfile = { accountUuid, profileUuid, pin ->
+                    scope.launch {
+                        repo.setActiveProfile(accountUuid, profileUuid, pin)
+                            .onFailure { snackbarHostState.showSnackbar(it.message ?: tr("切换 Plex 用户失败", "Failed to switch Plex user", "Plex ユーザーの切り替えに失敗しました", "Plex 사용자 전환에 실패했습니다", "切換 Plex 使用者失敗")) }
+                    }
+                },
+            )
+        }
     }
 
     val desktopWorkspace = workspace as? DriveWorkspace
@@ -524,7 +661,7 @@ fun DriveScreen(
         addLink = addLink,
         snackbarHostState = snackbarHostState,
         onOpenTransfers = onOpenTransfers,
-        onNavigateToPlayer = { file -> navigateToPlayer(file, emptyList()) },
+        onNavigateToPlayer = { file -> navigateToPlayer(file, emptyList(), null) },
         onLocatedFileChanged = { locatedFileId = it },
     )
 
@@ -593,6 +730,7 @@ fun DriveScreen(
         onOpenAddLink = ::openAddLink,
         onOpenMobileGoToPath = viewModel::openMobileGoToPath,
         onOpenSingleItemSheet = { viewModel.openSingleItemActions(it, displayedFiles) },
+        onOpenFilePreview = viewModel::openFilePreview,
         onOpenSelectionSheet = { viewModel.openSelectionActions(displayedFiles) },
         onDismissSheet = viewModel::dismissSheet,
         onSelectViewMode = { viewModel.selectViewMode(it, galleryActive) },
@@ -627,6 +765,12 @@ fun DriveScreen(
         onTogglePinFolder = { viewModel.togglePinFolder(it, pinnedFolders) },
         onRevealLocalInFileManager = viewModel::revealLocalInFileManager,
         onUnmountLocalFolder = viewModel::unmountLocalFolder,
+        onUnmountJellyfinServer = viewModel::removeJellyfinServer,
+        onUnmountPlexServer = viewModel::removePlexServer,
+        onRemovePlexAccount = viewModel::removePlexAccount,
+        onManagePlex = { showPlexManager = true },
+        onScanJellyfinLibrary = viewModel::scanJellyfinLibrary,
+        onScanPlexLibrary = viewModel::scanPlexLibrary,
     )
 
     DriveScreenContent(
@@ -692,6 +836,7 @@ private fun DriveScreenContent(
     val snackbarHostState = runtime.snackbarHostState
 
     val platform = LocalPikoPlatform.current
+    val services = LocalPikoServices.current
     val scope = rememberCoroutineScope()
     val desktop = isDesktopLayout()
     val pathInTopBar = desktop
@@ -715,6 +860,7 @@ private fun DriveScreenContent(
     var keyboardFocusTarget by remember { mutableStateOf<String?>(null) }
     var searchFocusRequests by remember { mutableIntStateOf(0) }
     var addressEditRequests by remember { mutableIntStateOf(0) }
+    var showLanShare by remember { mutableStateOf(false) }
 
     fun goHome() = navigation.updateFolderStack(listOf(PikoDriveRepository.ROOT_BREADCRUMB))
     fun backInBrowser(): Boolean {
@@ -927,7 +1073,7 @@ private fun DriveScreenContent(
         onOpenInExternalPlayer = events.onOpenInExternalPlayer,
         onOpenInNewTab = openInNewTab,
         onTogglePin = events.onTogglePinFolder,
-        onPlayVideo = events.onNavigateToPlayer,
+        onPlayVideo = { file, playlist -> events.onNavigateToPlayer(file, playlist, null) },
         onPreviewImage = events.onRequestImagePreview,
         onOpenSelectedGallery = events.onOpenSelectedGallery,
         onOpenFolderInGallery = { folder ->
@@ -948,10 +1094,19 @@ private fun DriveScreenContent(
         onRevealFromGalleryOrLibrary = ::revealFromGalleryOrLibrary,
         onRevealLocalInFileManager = events.onRevealLocalInFileManager,
         onUnmountLocal = events.onUnmountLocalFolder,
+        onUnmountJellyfin = events.onUnmountJellyfinServer,
+        onUnmountPlex = events.onUnmountPlexServer,
+        onManagePlex = events.onManagePlex,
+        onScanJellyfinLibrary = events.onScanJellyfinLibrary,
+        onScanPlexLibrary = events.onScanPlexLibrary,
     )
+    if (showLanShare) {
+        LanShareDialog(onDismiss = { showLanShare = false })
+    }
     val latestIntents by rememberUpdatedState(actionIntents)
     val latestEvents by rememberUpdatedState(events)
     val latestSnapshot by rememberUpdatedState(snapshot)
+    val latestDesktop by rememberUpdatedState(desktop)
     val latestShowProperties by rememberUpdatedState<(List<FileStat>, PanelAnchor) -> Unit>(::showProperties)
 
     fun targetsOf(file: FileStat): List<FileStat> =
@@ -973,32 +1128,49 @@ private fun DriveScreenContent(
                     withDismissAction = true,
                 )
             }
-            file.isPlayableVideo() -> latestEvents.onNavigateToPlayer(file, currentFiles.filter { it.isPlayableVideo() && (!it.isImportPreview || it.hash.isNotBlank()) })
+            file.isPlayableVideo() -> latestEvents.onNavigateToPlayer(
+                file,
+                currentFiles.filter { it.isPlayableVideo() && (!it.isImportPreview || it.hash.isNotBlank()) },
+                null,
+            )
             file.isPreviewableImage() && file.previewImageCoverUrl().isNotBlank() -> latestEvents.onRequestImagePreview(file)
+            file.isNetworkMount -> scope.launch {
+                services.driveRepository.localMounts.streamUrl(file.id)?.let(platform::openUrl)
+            }
             file.isLocal -> platform.localFiles.openExternally(file.params["local_path"].orEmpty(), false)
             else -> latestEvents.onRequestDownload(listOf(file), false)
         }
     }
     val latestOpenLeafFile by rememberUpdatedState(openLeafFile)
+    val openItem: (FileStat) -> Unit = { file ->
+        when {
+            state.libraryView == DriveLibrary.TRASH -> latestEvents.onOpenSingleItemSheet(file)
+            file.isFolder -> state.openFolder(file.id, file.name)
+            file.isUploading -> scope.launch {
+                snackbarHostState.showSnackbar(
+                    tr("文件仍在上传", "File is still uploading", "ファイルはアップロード中です", "파일 업로드 중입니다", "檔案仍在上傳"),
+                    withDismissAction = true,
+                )
+            }
+            file.isExtractableArchive && !file.isLocal && !file.isVaulted && !ArchiveEntryId.isEntry(file.id) ->
+                taskSlot.claim(
+                    tr("打开压缩包", "Open archive", "圧縮ファイルを開く", "압축 파일 열기", "開啟壓縮檔"),
+                    tr("打开压缩包", "Open archive", "圧縮ファイルを開く", "압축 파일 열기", "開啟壓縮檔"),
+                    task = null,
+                    conflictsWith = setOf(TaskSlot.Task.FEED),
+                ) { state.openArchive(file) }
+            ArchiveEntryId.isEntry(file.id) -> scope.launch { state.prepareArchiveEntry(file)?.let(latestOpenLeafFile) }
+            else -> latestOpenLeafFile(file)
+        }
+    }
+    val latestOpenItem by rememberUpdatedState(openItem)
     val latestItemActions by rememberUpdatedState<(FileStat, List<FileStat>, Boolean) -> List<SheetAction>>(::itemActions)
 
     val callbacks = remember(state) {
         DriveItemCallbacks(
-            onOpen = { file ->
-                when {
-                    state.libraryView == DriveLibrary.TRASH -> latestEvents.onOpenSingleItemSheet(file)
-                    file.isFolder -> state.openFolder(file.id, file.name)
-                    file.isUploading -> scope.launch {
-                        snackbarHostState.showSnackbar(tr("文件仍在上传", "File is still uploading", "ファイルはアップロード中です", "파일 업로드 중입니다", "檔案仍在上傳"), withDismissAction = true)
-                    }
-                    file.isExtractableArchive && !file.isLocal && !file.isVaulted && !ArchiveEntryId.isEntry(file.id) ->
-                        taskSlot.claim(tr("打开压缩包", "Open archive", "圧縮ファイルを開く", "압축 파일 열기", "開啟壓縮檔"), tr("打开压缩包", "Open archive", "圧縮ファイルを開く", "압축 파일 열기", "開啟壓縮檔"), task = null, conflictsWith = setOf(TaskSlot.Task.FEED)) { state.openArchive(file) }
-                    ArchiveEntryId.isEntry(file.id) -> scope.launch { state.prepareArchiveEntry(file)?.let(latestOpenLeafFile) }
-                    else -> latestOpenLeafFile(file)
-                }
-            },
+            onOpen = { latestOpenItem(it) },
             onRename = { file ->
-                if (!file.isLocal && !file.isUploading && !file.isImportPreview && state.libraryView != DriveLibrary.TRASH) {
+                if (!file.isVirtual && !file.isUploading && !file.isImportPreview && state.libraryView != DriveLibrary.TRASH) {
                     latestEvents.onRequestRename(file)
                 }
             },
@@ -1009,6 +1181,16 @@ private fun DriveScreenContent(
             onLongClick = { file ->
                 if (state.libraryView == DriveLibrary.DUPLICATES && file.isFolder) latestEvents.onOpenSingleItemSheet(file)
                 else if (state.isSelectionMode) state.setSelected(file.id, file.id !in state.selectedFileIds)
+                else if (!latestDesktop) {
+                    val usePreview = !file.isUploading &&
+                        !file.isVaulted &&
+                        !file.isImportPreview &&
+                        !ArchiveEntryId.isEntry(file.id) &&
+                        state.libraryView != DriveLibrary.TRASH &&
+                        state.archiveView == null &&
+                        state.importPreviewView == null
+                    if (usePreview) latestEvents.onOpenFilePreview(file) else latestEvents.onOpenSingleItemSheet(file)
+                }
                 else state.enterSelection(file.id)
             },
             onSelect = { file, selected -> state.setSelected(file.id, selected) },
@@ -1046,7 +1228,7 @@ private fun DriveScreenContent(
                     latestIntents.displayedFiles.filter { it.id in state.selectedFileIds }
                 } else {
                     listOf(file)
-                }.filterNot { it.isLocal || it.isUploading || it.isVaulted || it.isImportPreview }
+                }.filterNot { it.isVirtual || it.isUploading || it.isVaulted || it.isImportPreview }
                 if (batch.isEmpty()) null else FileDragPayload(
                     ids = batch.map { it.id },
                     parentIds = batch.mapTo(HashSet()) { it.parentId },
@@ -1164,6 +1346,32 @@ private fun DriveScreenContent(
         commands.emptyPlace -> libraryPageActions(libraryView, state.files.isEmpty(), events.onRequestLibraryConfirm) { state.files.map { it.id } }.firstOrNull()
         else -> null
     }
+    var addSheetOpen by rememberSaveable { mutableStateOf(false) }
+    val addSheetActions = buildList {
+        if (commands.addLink) {
+            add(
+                SheetAction(
+                    Icons.Outlined.Bolt,
+                    if (instantState != null) tr("继续添加链接", "Add more links", "リンクを追加する", "링크 계속 추가", "繼續新增連結") else tr("添加链接", "Add link", "リンクを追加", "링크 추가", "新增連結"),
+                    events.onOpenAddLink,
+                    group = ActionGroup.Create,
+                    pending = addLink.hasCollapsedWork,
+                ),
+            )
+        }
+        if (commands.create) {
+            add(SheetAction(Icons.Outlined.CreateNewFolder, tr("新建文件夹", "New folder", "新規フォルダー", "새 폴더", "新增資料夾"), events.onRequestNewFolder, group = ActionGroup.Create))
+            snapshot.mountAction?.let { add(it) }
+            add(SheetAction(Icons.Outlined.UploadFile, tr("上传文件", "Upload files", "ファイルをアップロード", "파일 업로드", "上傳檔案"), events.onPickFiles, group = ActionGroup.Create))
+            add(SheetAction(Icons.Outlined.DriveFolderUpload, tr("上传文件夹", "Upload folder", "フォルダーをアップロード", "폴더 업로드", "上傳資料夾"), events.onPickFolder, group = ActionGroup.Create))
+        }
+        if (commands.paste) {
+            add(SheetAction(Icons.Outlined.ContentPaste, tr("粘贴", "Paste", "貼り付け", "붙여넣기", "貼上"), state::paste, group = ActionGroup.Edit))
+        }
+    }
+    val compactAddAction = placePrimaryAction ?: addSheetActions.takeIf { it.isNotEmpty() }?.let {
+        SheetAction(Icons.Outlined.Add, tr("新建", "New", "新規", "새로 만들기", "新增"), { addSheetOpen = true })
+    }
 
     val addressBar: @Composable () -> Unit = {
         DriveAddressField(
@@ -1217,6 +1425,46 @@ private fun DriveScreenContent(
     val topBarScrollBehavior = rememberListScrollTint {
         gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0
     }
+    var compactToolsCollapsed by remember { mutableStateOf(false) }
+    val toolsScrollThreshold = with(LocalDensity.current) { 12.dp.roundToPx() }
+    LaunchedEffect(gridState, toolsScrollThreshold) {
+        var lastIndex = gridState.firstVisibleItemIndex
+        var lastOffset = gridState.firstVisibleItemScrollOffset
+        var accumulated = 0
+        snapshotFlow { gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset }
+            .collect { (index, offset) ->
+                when {
+                    index == 0 && offset == 0 -> {
+                        compactToolsCollapsed = false
+                        accumulated = 0
+                    }
+                    index > lastIndex -> {
+                        compactToolsCollapsed = true
+                        accumulated = 0
+                    }
+                    index < lastIndex -> {
+                        compactToolsCollapsed = false
+                        accumulated = 0
+                    }
+                    else -> {
+                        val delta = offset - lastOffset
+                        accumulated = if (accumulated == 0 || (accumulated > 0) == (delta > 0)) accumulated + delta else delta
+                        when {
+                            accumulated >= toolsScrollThreshold -> {
+                                compactToolsCollapsed = true
+                                accumulated = 0
+                            }
+                            accumulated <= -toolsScrollThreshold -> {
+                                compactToolsCollapsed = false
+                                accumulated = 0
+                            }
+                        }
+                    }
+                }
+                lastIndex = index
+                lastOffset = offset
+            }
+    }
     val onDuplicateKindChange: (DuplicateKind) -> Unit = { kind ->
         state.exitSelection()
         duplicateReport.selectKind(kind)
@@ -1230,7 +1478,9 @@ private fun DriveScreenContent(
         addLink = addLink,
         desktop = desktop,
         onTargetPicked = navigation::updateFolderStack,
-        onPreview = { fileId, fileName -> events.onNavigateToPlayer(FileStat(id = fileId, name = fileName), emptyList()) },
+        onPreview = { fileId, fileName ->
+            events.onNavigateToPlayer(FileStat(id = fileId, name = fileName), emptyList(), null)
+        },
     )
     AddLinkBlockedAction(addLink)
 
@@ -1289,10 +1539,17 @@ private fun DriveScreenContent(
             },
     ) {
         TaskSheetScaffold(taskSheet) {
+            val compactDockSnackbarClearance =
+                if (!LocalFramed.current && !state.isSelectionMode) CompactDockSnackbarClearance else 0.dp
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
                 containerColor = if (pathInTopBar) MaterialTheme.colorScheme.frame else MaterialTheme.colorScheme.background,
-                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                snackbarHost = {
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier.padding(bottom = compactDockSnackbarClearance),
+                    )
+                },
                 topBar = {
                     if (pathInTopBar) {
                         DriveDesktopHeader(
@@ -1371,6 +1628,7 @@ private fun DriveScreenContent(
                             feedShown = snapshot.feedShown,
                             feedStashed = snapshot.feedStashed,
                             hasFeedEntry = events.onFeedShownChange != null,
+                            viewMode = snapshot.viewMode,
                             tileSize = snapshot.tileSize,
                             onSelectAll = ::selectAllDisplayed,
                             onOpenSelectionActions = events.onOpenSelectionSheet,
@@ -1384,8 +1642,11 @@ private fun DriveScreenContent(
                             onDuplicateKindChange = onDuplicateKindChange,
                             onGalleryShownChange = changeGalleryShown,
                             onFeedShownChange = changeFeedShown,
+                            onViewModeChange = events.onSelectViewMode,
                             onTileSizeChange = events.onSelectTileSize,
                             onGalleryShowImagesChange = events.onSetGalleryShowImages,
+                            addAction = compactAddAction,
+                            toolsCollapsed = compactToolsCollapsed,
                         )
                     }
                 },
@@ -1398,23 +1659,6 @@ private fun DriveScreenContent(
                                 buildDriveOperations(state, commandTargets.first(), commandTargets, actionIntents)
                             } else emptyList(),
                             onOpenSelectionActions = events.onOpenSelectionSheet,
-                        )
-                    }
-                },
-                floatingActionButton = {
-                    if (!pathInTopBar) {
-                        DriveAddFabMenu(
-                            acceptsNavigation = snapshot.acceptsNavigation,
-                            isSelectionMode = state.isSelectionMode,
-                            commands = commands,
-                            placePrimaryAction = placePrimaryAction,
-                            hasActiveInstantDraft = instantState != null,
-                            hasCollapsedAddLinkWork = addLink.hasCollapsedWork,
-                            mountAction = snapshot.mountAction,
-                            onPaste = state::paste,
-                            onOpenAddLink = events.onOpenAddLink,
-                            onNewFolder = events.onRequestNewFolder,
-                            onPickFiles = events.onPickFiles,
                         )
                     }
                 },
@@ -1455,7 +1699,8 @@ private fun DriveScreenContent(
                         galleryActive = snapshot.galleryActive,
                         galleryShowImages = snapshot.galleryShowImages,
                         isSpoilerBlurEnabled = snapshot.isSpoilerBlurEnabled,
-                        itemMoreButton = pointerSource.isTouchLike,
+                        // 窄布局的触屏长按直接打开操作面板；宽窗口触屏仍保留行尾入口。
+                        itemMoreButton = pointerSource.isTouchLike && desktop,
                         inDuplicates = inDuplicates,
                         duplicateState = duplicateState,
                         duplicateReport = duplicateReport,
@@ -1487,6 +1732,7 @@ private fun DriveScreenContent(
                                 onPickFiles = events.onPickFiles,
                                 onPickFolder = events.onPickFolder,
                                 onOpenAddLink = events.onOpenAddLink,
+                                onOpenLanShare = { showLanShare = true },
                                 onSelectAll = ::selectAllDisplayed,
                                 onLibraryConfirm = events.onRequestLibraryConfirm,
                                 onShowFolderProperties = ::showFolderProperties,
@@ -1524,11 +1770,28 @@ private fun DriveScreenContent(
                 showProperties(files, PanelAnchor.Centered)
             }
         },
+        isSpoilerBlurEnabled = snapshot.isSpoilerBlurEnabled,
+        onOpenItem = openItem,
+        onOpenVideo = { file, startMillis ->
+            latestEvents.onNavigateToPlayer(
+                file,
+                latestIntents.displayedFiles.filter { it.isPlayableVideo() && (!it.isImportPreview || it.hash.isNotBlank()) },
+                startMillis,
+            )
+        },
+        onEnterSelection = { state.enterSelection(it.id) },
         onCopySource = events.onCopySource,
         onUpdateFolderStack = navigation::updateFolderStack,
         onOpenFromMap = ::openFromMap,
         onDismissSheet = events.onDismissSheet,
     )
+
+    if (addSheetOpen) {
+        DriveAddSheet(
+            actions = addSheetActions,
+            onDismiss = { addSheetOpen = false },
+        )
+    }
 }
 
 @Composable

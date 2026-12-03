@@ -12,11 +12,14 @@ import dev.piko.data.repository.isPlayableVideo
 import dev.piko.data.repository.isPreviewableImage
 import dev.piko.shared.data.ArchiveEntryId
 import dev.piko.shared.data.ArchiveLocation
+import dev.piko.shared.data.DeviceLocation
 import dev.piko.shared.data.DriveLibrary
 import dev.piko.shared.data.ImportPreviewEntryId
 import dev.piko.shared.data.ImportPreviewLocation
+import dev.piko.shared.data.LocalMountOutcome
 import dev.piko.shared.data.PikoDriveRepository
-import dev.piko.shared.data.isDriveFolderId
+import dev.piko.shared.data.SmbMountInfo
+import dev.piko.shared.data.WebDavMountInfo
 import dev.piko.shared.data.isImportPreview
 import dev.piko.shared.download.PikoDownloadCoordinator
 import dev.piko.shared.i18n.tr
@@ -93,6 +96,8 @@ internal sealed interface DriveDialog {
 /** 网盘页底部/侧边操作面板状态（Screen UI State）。 */
 @Stable
 internal sealed interface DriveSheet {
+    data class FilePreview(val file: FileStat) : DriveSheet
+
     data class SingleItemActions(val file: FileStat) : DriveSheet
 
     data class SelectionActions(val targetIds: Set<String>) : DriveSheet
@@ -153,7 +158,7 @@ internal class DriveViewModel(
     var activeSheet by mutableStateOf<DriveSheet?>(null)
         private set
 
-    private var pendingMountDestination: Pair<String, String>? = null
+    private var pendingMountAccount: String? = null
 
     private val _effects = MutableSharedFlow<DriveUiEffect>(
         extraBufferCapacity = 16,
@@ -346,6 +351,10 @@ internal class DriveViewModel(
         }
     }
 
+    fun openFilePreview(file: FileStat) {
+        activeSheet = DriveSheet.FilePreview(file)
+    }
+
     fun openSelectionActions(displayedFiles: List<FileStat>) {
         val ids = displayedFiles.filter { it.id in state.selectedFileIds }.mapTo(LinkedHashSet()) { it.id }
         activeSheet = if (ids.isNotEmpty()) DriveSheet.SelectionActions(ids) else null
@@ -506,26 +515,135 @@ internal class DriveViewModel(
     }
 
     fun beginLocalMount(activeFolderId: String): Boolean {
-        if (!isDriveFolderId(activeFolderId)) return false
         val account = driveRepo.currentAccount ?: return false
-        pendingMountDestination = account to activeFolderId
+        pendingMountAccount = account
         return true
     }
 
     fun completeLocalMount(path: String, name: String) {
-        val destination = pendingMountDestination ?: return
-        pendingMountDestination = null
+        val account = pendingMountAccount ?: return
+        pendingMountAccount = null
         launchLocalAction {
-            if (destination.first == driveRepo.currentAccount) {
-                val outcome = driveRepo.localMounts.mountOrExisting(destination.second, path, name)
+            if (account == driveRepo.currentAccount) {
+                val outcome = driveRepo.localMounts.mountOrExisting(path, name)
+                state.restoreFolderStack(
+                    listOf(PikoDriveRepository.ROOT_BREADCRUMB, DeviceLocation.rootCrumb(), DeviceLocation.selfCrumb()),
+                )
                 state.highlight(setOf(outcome.mount.location.id))
                 if (outcome.alreadyMounted) {
                     _effects.emit(
                         DriveUiEffect.ShowSnackbar(
-                            tr("此文件夹已挂载在当前目录", "This folder is already mounted here", "このフォルダーは既にここにマウントされています", "이 폴더는 이미 현재 위치에 마운트되어 있습니다", "此資料夾已掛載於目前目錄"),
+                            tr("此文件夹已挂载", "This folder is already mounted", "このフォルダーは既にマウントされています", "이 폴더는 이미 마운트되어 있습니다", "此資料夾已掛載"),
                         ),
                     )
                 }
+            }
+        }
+    }
+
+    suspend fun testSmb(info: SmbMountInfo, password: String) {
+        driveRepo.localMounts.testSmb(info, password)
+    }
+
+    suspend fun mountSmb(info: SmbMountInfo, name: String, password: String): LocalMountOutcome {
+        val account = driveRepo.currentAccount ?: error(tr("未登录", "Not signed in", "ログインしていません", "로그인하지 않았습니다", "尚未登入"))
+        val outcome = driveRepo.localMounts.mountSmb(info, name, password)
+        if (account == driveRepo.currentAccount) {
+            state.restoreFolderStack(
+                listOf(PikoDriveRepository.ROOT_BREADCRUMB, DeviceLocation.rootCrumb()),
+            )
+            state.highlight(setOf(outcome.mount.location.id))
+        }
+        return outcome
+    }
+
+    suspend fun testWebDav(info: WebDavMountInfo, password: String) {
+        driveRepo.localMounts.testWebDav(info, password)
+    }
+
+    suspend fun mountWebDav(info: WebDavMountInfo, name: String, password: String): LocalMountOutcome {
+        val account = driveRepo.currentAccount ?: error(tr("未登录", "Not signed in", "ログインしていません", "로그인하지 않았습니다", "尚未登入"))
+        val outcome = driveRepo.localMounts.mountWebDav(info, name, password)
+        if (account == driveRepo.currentAccount) {
+            state.restoreFolderStack(
+                listOf(PikoDriveRepository.ROOT_BREADCRUMB, DeviceLocation.rootCrumb()),
+            )
+            state.highlight(setOf(outcome.mount.location.id))
+        }
+        return outcome
+    }
+
+    suspend fun loginJellyfin(url: String, name: String, username: String, password: String) {
+        val account = driveRepo.currentAccount ?: error(tr("未登录", "Not signed in", "ログインしていません", "로그인하지 않았습니다", "尚未登入"))
+        val server = driveRepo.jellyfin?.authenticate(url, username, password, name)
+            ?: error(tr("Jellyfin 不可用", "Jellyfin is unavailable", "Jellyfin を利用できません", "Jellyfin을 사용할 수 없습니다", "Jellyfin 無法使用"))
+        if (account == driveRepo.currentAccount) {
+            state.restoreFolderStack(
+                listOf(PikoDriveRepository.ROOT_BREADCRUMB, DeviceLocation.rootCrumb(), DeviceLocation.selfCrumb()),
+            )
+            state.highlight(setOf(dev.piko.shared.data.JellyfinLocation(server.serverId).id))
+        }
+    }
+
+    fun removeJellyfinServer(serverId: String) {
+        viewModelScope.launch {
+            driveRepo.jellyfin?.remove(serverId)
+            state.restoreFolderStack(
+                listOf(PikoDriveRepository.ROOT_BREADCRUMB, DeviceLocation.rootCrumb()),
+            )
+        }
+    }
+
+    fun removePlexServer(mountId: String) {
+        viewModelScope.launch {
+            driveRepo.plex?.removeServer(mountId)
+            state.restoreFolderStack(
+                listOf(PikoDriveRepository.ROOT_BREADCRUMB, DeviceLocation.rootCrumb()),
+            )
+        }
+    }
+
+    fun removePlexAccount(accountUuid: String) {
+        viewModelScope.launch {
+            driveRepo.plex?.removeAccount(accountUuid)
+            state.restoreFolderStack(
+                listOf(PikoDriveRepository.ROOT_BREADCRUMB, DeviceLocation.rootCrumb()),
+            )
+        }
+    }
+
+    fun scanJellyfinLibrary(serverId: String, itemId: String) {
+        scanMediaLibrary { driveRepo.jellyfin?.scanLibrary(serverId, itemId) }
+    }
+
+    fun scanPlexLibrary(mountId: String, sectionId: String) {
+        scanMediaLibrary { driveRepo.plex?.scanLibrary(mountId, sectionId) }
+    }
+
+    private fun scanMediaLibrary(action: suspend () -> Unit?) {
+        viewModelScope.launch {
+            try {
+                action()
+                _effects.emit(
+                    DriveUiEffect.ShowSnackbar(
+                        tr("已触发媒体库扫描", "Library scan requested", "ライブラリのスキャンを開始しました", "미디어 라이브러리 스캔을 시작했습니다", "已觸發媒體庫掃描"),
+                    ),
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                PikoLog.w("MediaServer", "扫描媒体库失败", error)
+                _effects.emit(
+                    DriveUiEffect.ShowSnackbar(
+                        tr(
+                            "扫描请求失败，请确认账号有服务器管理权限",
+                            "Scan request failed; check that the account can manage the server",
+                            "スキャン要求に失敗しました。アカウントのサーバー管理権限を確認してください",
+                            "스캔 요청에 실패했습니다. 계정의 서버 관리 권한을 확인하세요",
+                            "掃描要求失敗，請確認帳號有伺服器管理權限",
+                        ),
+                    ),
+                )
             }
         }
     }

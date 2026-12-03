@@ -48,6 +48,14 @@ kotlin {
                 implementation(libs.sqlite.jdbc)
             }
         }
+        val jvmSharedMain by getting {
+            dependencies {
+                implementation(libs.smbj)
+                implementation(libs.jellyfin.core)
+                implementation(libs.zxing.core)
+                runtimeOnly(libs.slf4j.nop)
+            }
+        }
         commonTest.dependencies {
             implementation(kotlin("test"))
         }

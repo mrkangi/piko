@@ -25,6 +25,10 @@ class AndroidPikoSessionStore(private val context: Context) : PikoSessionStore {
     private fun sessionKey(account: String) = stringPreferencesKey("pikpak_session_$account")
     private fun passwordKey(account: String) = stringPreferencesKey("pikpak_password_$account")
     private fun archivePasswordsKey(account: String) = stringPreferencesKey("pikpak_archive_passwords_$account")
+    private fun localMountPasswordKey(account: String, mountId: String) =
+        stringPreferencesKey("piko_local_mount_password_${account}_$mountId")
+    private fun jellyfinTokenKey(serverId: String) = stringPreferencesKey("piko_jellyfin_token_$serverId")
+    private fun plexCredentialsKey(accountUuid: String) = stringPreferencesKey("piko_plex_credentials_$accountUuid")
 
     override suspend fun load(account: String): Session? {
         val stored = context.dataStore.data.first()[sessionKey(account)] ?: return null
@@ -117,6 +121,48 @@ class AndroidPikoSessionStore(private val context: Context) : PikoSessionStore {
     override suspend fun saveArchivePasswords(account: String, serialized: String) {
         val sealed = CredentialCipher.encrypt(serialized)
         context.dataStore.edit { it[archivePasswordsKey(account)] = sealed }
+    }
+
+    override suspend fun loadLocalMountPassword(account: String, mountId: String): String? {
+        val stored = context.dataStore.data.first()[localMountPasswordKey(account, mountId)] ?: return null
+        return CredentialCipher.decrypt(stored)
+    }
+
+    override suspend fun saveLocalMountPassword(account: String, mountId: String, password: String) {
+        val sealed = CredentialCipher.encrypt(password)
+        context.dataStore.edit { it[localMountPasswordKey(account, mountId)] = sealed }
+    }
+
+    override suspend fun clearLocalMountPassword(account: String, mountId: String) {
+        context.dataStore.edit { it.remove(localMountPasswordKey(account, mountId)) }
+    }
+
+    override suspend fun loadJellyfinToken(serverId: String): String? {
+        val stored = context.dataStore.data.first()[jellyfinTokenKey(serverId)] ?: return null
+        return CredentialCipher.decrypt(stored)
+    }
+
+    override suspend fun saveJellyfinToken(serverId: String, token: String) {
+        val sealed = CredentialCipher.encrypt(token)
+        context.dataStore.edit { it[jellyfinTokenKey(serverId)] = sealed }
+    }
+
+    override suspend fun clearJellyfinToken(serverId: String) {
+        context.dataStore.edit { it.remove(jellyfinTokenKey(serverId)) }
+    }
+
+    override suspend fun loadPlexCredentials(accountUuid: String): String? {
+        val stored = context.dataStore.data.first()[plexCredentialsKey(accountUuid)] ?: return null
+        return CredentialCipher.decrypt(stored)
+    }
+
+    override suspend fun savePlexCredentials(accountUuid: String, serialized: String) {
+        val sealed = CredentialCipher.encrypt(serialized)
+        context.dataStore.edit { it[plexCredentialsKey(accountUuid)] = sealed }
+    }
+
+    override suspend fun clearPlexCredentials(accountUuid: String) {
+        context.dataStore.edit { it.remove(plexCredentialsKey(accountUuid)) }
     }
 
     private fun MutablePreferences.dropLegacyMirror() {

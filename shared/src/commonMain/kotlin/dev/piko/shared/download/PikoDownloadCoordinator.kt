@@ -376,7 +376,12 @@ class PikoDownloadCoordinator(
     }
 
     /** [chosen] 为 null 时按上限 [maxHeight] 挑档，它也为 null 时取设置里的下载画质。 */
-    private fun enqueueFiles(files: List<FileStat>, leasedSource: Boolean, chosen: DownloadQuality? = null, maxHeight: Int? = null) {
+    private fun enqueueFiles(
+        files: List<FileStat>,
+        leasedSource: Boolean,
+        chosen: DownloadQuality? = null,
+        maxHeight: Int? = null,
+    ) {
         val account = currentAccount()
         val accepted = files.filter { !it.isFolder && !it.isUploading }.distinctBy { it.id }
         if (accepted.isEmpty()) return
@@ -391,7 +396,9 @@ class PikoDownloadCoordinator(
                 val added = accepted.map { file ->
                     val existing = existingTask(file, account, chosen)
                     if (existing != null) {
-                        existing.copy(status = if (existing.status == DownloadStatus.PAUSED || existing.status == DownloadStatus.FAILED) DownloadStatus.PENDING else existing.status)
+                        existing.copy(
+                            status = if (existing.status == DownloadStatus.PAUSED || existing.status == DownloadStatus.FAILED) DownloadStatus.PENDING else existing.status,
+                        )
                     } else if (chosen?.name != null) {
                         transcodeTask(file, chosen, account, now, taken)
                     } else {
@@ -422,7 +429,13 @@ class PikoDownloadCoordinator(
     }
 
     /** 指定转码档的任务。文件名带上档位，与原画的下载分开；大小没探到时开始下载前再探。 */
-    private suspend fun transcodeTask(file: FileStat, quality: DownloadQuality, account: String, now: Long, taken: MutableSet<String>): DownloadTask {
+    private suspend fun transcodeTask(
+        file: FileStat,
+        quality: DownloadQuality,
+        account: String,
+        now: Long,
+        taken: MutableSet<String>,
+    ): DownloadTask {
         val label = quality.name ?: error("原画不是转码档")
         val wanted = transcodeFileName(localNameOf(file), label)
         val size = quality.sizeBytes ?: 0L

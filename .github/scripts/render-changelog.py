@@ -76,6 +76,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
     parser.add_argument("--template")
+    parser.add_argument("--repo", default="NihilDigit/piko")
     parser.add_argument("--out-release-notes")
     parser.add_argument("--out-notes-json")
     parser.add_argument("--require-all", action="store_true")
@@ -95,7 +96,12 @@ def main():
     if not all((args.template, args.out_release_notes, args.out_notes_json)):
         parser.error("rendering requires --template, --out-release-notes and --out-notes-json")
     body = notes.get("zh-Hans", "")
-    template = Path(args.template).read_text(encoding="utf-8").replace("{{version}}", args.version)
+    template = (
+        Path(args.template)
+        .read_text(encoding="utf-8")
+        .replace("{{version}}", args.version)
+        .replace("{{repo}}", args.repo)
+    )
     with open(args.out_release_notes, "w", encoding="utf-8", newline="\n") as output:
         output.write((body + "\n\n" if body else "") + template)
     with open(args.out_notes_json, "w", encoding="utf-8", newline="\n") as output:

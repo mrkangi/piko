@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled._360
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.MaterialTheme
@@ -36,7 +38,12 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusTarget
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
@@ -56,6 +63,9 @@ import dev.piko.shared.media.player.PlaybackStatsSection
 import dev.piko.shared.media.player.PlayerAspectRatio
 import dev.piko.shared.media.player.PlaylistEntry
 import dev.piko.shared.media.player.VideoCropRegion
+import dev.piko.shared.media.player.VideoDecodeMode
+import dev.piko.shared.media.player.VrModeState
+import dev.piko.ui.components.CompactMediaLoadingIndicator
 import dev.piko.ui.components.LocalPointerSource
 import dev.piko.ui.components.SheetAction
 import io.github.nihildigit.pikpak.FileStat
@@ -63,6 +73,7 @@ import kotlin.math.abs
 
 private val HUD_TOP_PADDING = 88.dp
 private val COMPACT_WIDTH = 600.dp
+private const val WHEEL_ZOOM_STEP = 1.06f
 private const val SUBTITLE_LABEL_MAX_LENGTH = 16
 private val PLAIN_EPISODE = Regex("""[0-9]+(\.[0-9]+)?""")
 
@@ -80,12 +91,26 @@ fun MobilePlayerControls(
     positionMillis: Long,
     durationMillis: Long,
     bufferedPositionMillis: Long,
+    /** 拖动进度时显示在进度条上方的当前帧；null 时只显示时间气泡。 */
+    seekPreview: SeekPreviewFrame? = null,
+    /** 实际取帧与缓存；为 null 时只显示 [seekPreview]（截图与桌面预览用）。 */
+    seekPreviewController: SeekPreviewController? = null,
     playbackSpeed: Float?,
     aspectRatio: PlayerAspectRatio?,
+    vrMode: VrModeState? = null,
+    onVrModeChange: (VrModeState) -> Unit = {},
+    /** 拖动画面转视角的增量；由状态持有者同步累加，见 PlayerScreenState.panVr。 */
+    onVrPan: (deltaYawRadians: Float, deltaPitchRadians: Float) -> Unit = { _, _ -> },
+    /** 视野缩放倍数，大于 1 是拉近。 */
+    onVrZoom: (scale: Float) -> Unit = {},
+    decodeMode: VideoDecodeMode? = null,
+    onDecodeModeChange: ((VideoDecodeMode) -> Unit)? = null,
     cropRegion: VideoCropRegion? = null,
     videoAspect: Float? = null,
     qualityOptions: List<String>,
     currentQuality: String?,
+    /** 正在切换到的清晰度；只在云视频切档时非 null。 */
+    qualitySwitchTarget: String? = null,
     errorMessage: String?,
     resumedFromMillis: Long?,
     onPlayPause: () -> Unit,
@@ -98,9 +123,12 @@ fun MobilePlayerControls(
     onRestartFromBeginning: () -> Unit,
     onBack: () -> Unit,
     onToggleFullscreen: () -> Unit,
+    /** 独立窗口里窗口尺寸归系统管，不给全屏键。 */
+    showFullscreenToggle: Boolean = true,
+    /** 内嵌在视频详情页的画面区里：顶栏不重复标题，底栏不占屏幕导航栏高度。 */
+    embedded: Boolean = false,
     modifier: Modifier = Modifier,
     isFullscreen: Boolean = false,
-    isLandscapeVideo: Boolean? = null,
     playlist: List<PlaylistEntry> = emptyList(),
     currentFileId: String = "",
     hasPrevious: Boolean = false,
@@ -151,6 +179,16 @@ fun MobilePlayerControls(
         errorMessage = errorMessage,
         onSpeedChange = onSpeedChange,
     )
+    // 底栏在宽窄之间来回时锚在栏上的浮层会失去锚点：宽屏的倍速浮窗在窄屏收进了「更多」，
+    // 窄屏的「更多」在宽屏不再存在。状态留着会让控件一直不自动收起
+    LaunchedEffect(compactWidth) {
+        if (compactWidth) {
+            ui.isQualityPopupOpen = false
+            ui.isSpeedPopupOpen = false
+        } else {
+            ui.isMoreMenuOpen = false
+        }
+    }
     SideEffect {
         ui.currentPositionMillis = positionMillis
         ui.currentDurationMillis = durationMillis
@@ -182,10 +220,28 @@ fun MobilePlayerControls(
     val hudIndicator = ui.computeHudIndicator(durationMillis)
     val centerIndicator = ui.flashIndicator
     val seekPreviewMillis = (ui.activeGesture as? PlayerGesture.Seek)?.targetMillis(durationMillis) ?: ui.settledSeekMillis
+    val vr = vrMode
+    val vrEnabled = vr?.enabled == true
+    // 滚轮处理挂在不会随视角变化重建的 pointerInput 里，读最新的值要靠 rememberUpdatedState
+    val currentVrMode by rememberUpdatedState(vrMode)
+    val currentOnVrZoom by rememberUpdatedState(onVrZoom)
 
     val chromeVisible = ui.controlsVisible && !ui.isLocked && !ui.isEditingCropRegion
     val bottomBarVisible = (chromeVisible || seekPreviewMillis != null) && !ui.isEditingCropRegion
-    val centerVisible = ((chromeVisible && !ui.isBoosting) || isLoading || centerIndicator != null) && errorMessage == null && !ui.isEditingCropRegion
+    // 内嵌详情页的贴底进度条独立于底栏：拖动它只临时点亮并露出圆点，不强行展开整套控件。
+    var embeddedScrubPositionMillis by remember { mutableStateOf<Long?>(null) }
+    var barScrubPositionMillis by remember { mutableStateOf<Long?>(null) }
+    val seekPreviewTarget = barScrubPositionMillis ?: embeddedScrubPositionMillis ?: seekPreviewMillis
+    LaunchedEffect(seekPreviewTarget, seekPreviewController) {
+        seekPreviewController?.request(seekPreviewTarget)
+    }
+    val shownSeekPreview = seekPreviewController?.frame ?: seekPreview
+    val isSeeking = ui.isScrubbing || seekPreviewMillis != null || embeddedScrubPositionMillis != null
+    // 收起控件后加载只留角落的小指示，不再用画面中央的大按钮托着转圈遮住内容
+    val compactLoadingVisible = isLoading && !chromeVisible && !isSeeking && errorMessage == null && !ui.isEditingCropRegion
+    val centerVisible = ((chromeVisible && !ui.isBoosting) || centerIndicator != null) &&
+        (!embedded || !isPlaying || centerIndicator != null) &&
+        errorMessage == null && !ui.isEditingCropRegion && !isSeeking
 
     BackHandler(enabled = isFullscreen && !ui.isEditingCropRegion, onBack = onToggleFullscreen)
     BackHandler(enabled = ui.isEditingCropRegion) { ui.cancelCropEdit(onAspectRatioChange) }
@@ -210,20 +266,29 @@ fun MobilePlayerControls(
         Box(
             modifier = modifier
                 .fillMaxSize()
+                // 内嵌详情页的进度圆点允许轻微越出画面底边，后面的正文不能把它裁掉。
+                .then(if (embedded) Modifier.graphicsLayer { clip = false } else Modifier)
                 .onSizeChanged { viewportSize = it }
                 .onPreviewKeyEvent { event ->
-                    ui.handleKey(
-                        event = event,
-                        onPlayPause = onPlayPause,
-                        onSeek = onSeek,
-                        onSpeedChange = onSpeedChange,
-                        onAspectRatioChange = onAspectRatioChange,
-                        onToggleFullscreen = onToggleFullscreen,
-                        onRotationChange = onRotationChange,
-                        onSelectSubtitleTrack = onSelectSubtitleTrack,
-                        onPrevious = onPrevious,
-                        onNext = onNext,
-                    )
+                    // VR 模式下 R 是「回正视角」，不再是画面旋转
+                    if (vrEnabled && !ui.isEditingCropRegion && event.type == KeyEventType.KeyDown && event.key == Key.R) {
+                        vrMode?.let { onVrModeChange(it.resetView()) }
+                        ui.interacted()
+                        true
+                    } else {
+                        ui.handleKey(
+                            event = event,
+                            onPlayPause = onPlayPause,
+                            onSeek = onSeek,
+                            onSpeedChange = onSpeedChange,
+                            onAspectRatioChange = onAspectRatioChange,
+                            onToggleFullscreen = onToggleFullscreen,
+                            onRotationChange = onRotationChange,
+                            onSelectSubtitleTrack = onSelectSubtitleTrack,
+                            onPrevious = onPrevious,
+                            onNext = onNext,
+                        )
+                    }
                 }
                 .focusRequester(focusRequester)
                 .then(if (!pointerSource.isTouchLike) Modifier.focusTarget() else Modifier)
@@ -287,6 +352,10 @@ fun MobilePlayerControls(
                 },
                 seekTapActive = { ui.doubleTapVisible && ui.tapSeekRound && pointerSource.isTouchLike },
                 onSpeedBoost = { active -> if (active) ui.startBoost(onSpeedChange) else ui.endBoost(onSpeedChange) },
+                vrModeEnabled = vrEnabled,
+                vrFovDegrees = { vr?.fovDegrees ?: VrModeState.DEFAULT_FOV_DEGREES },
+                onVrPan = onVrPan,
+                onVrZoom = onVrZoom,
                 modifier = Modifier.pointerInput(ui.isLocked, ui.isEditingCropRegion) {
                     if (ui.isLocked || ui.isEditingCropRegion) return@pointerInput
                     awaitPointerEventScope {
@@ -296,16 +365,22 @@ fun MobilePlayerControls(
                             val change = event.changes.firstOrNull() ?: continue
                             val dy = change.scrollDelta.y
                             if (dy == 0f) continue
-                            ui.stepVolume(if (dy < 0f) VOLUME_KEY_STEP else -VOLUME_KEY_STEP)
+                            val current = currentVrMode
+                            if (current?.enabled == true) {
+                                // 滚轮一格约 6% 的视野，向上滚是拉近
+                                currentOnVrZoom(if (dy < 0f) WHEEL_ZOOM_STEP else 1f / WHEEL_ZOOM_STEP)
+                            } else {
+                                ui.stepVolume(if (dy < 0f) VOLUME_KEY_STEP else -VOLUME_KEY_STEP)
+                            }
                             change.consume()
                         }
                     }
                 },
             )
 
-            val isSeeking = ui.isScrubbing || seekPreviewMillis != null
             PlayerBottomStack(controlsVisible = bottomBarVisible, isLandscape = isLandscape) {
                 snackbarHost()
+                QualitySwitchNotice(qualitySwitchTarget)
                 if (resumedFromMillis != null) {
                     ResumeTipCapsule(
                         visible = ui.showResumeTip && !ui.isLocked && !isSeeking,
@@ -317,19 +392,52 @@ fun MobilePlayerControls(
                         onDismiss = { ui.showResumeTip = false },
                     )
                 }
-                FullscreenPromptButton(
-                    visible = !isFullscreen && !ui.isLocked && !isLandscape && isLandscapeVideo == true &&
-                        errorMessage == null && !ui.isEditingCropRegion && !isSeeking,
-                    onClick = onToggleFullscreen,
-                )
                 RestoreCropPromptButton(
-                    visible = chromeVisible && !isSeeking && aspectRatio == PlayerAspectRatio.RegionCrop && errorMessage == null,
+                    visible = chromeVisible && !isSeeking && aspectRatio == PlayerAspectRatio.RegionCrop &&
+                        errorMessage == null && !vrEnabled,
                     onClick = {
                         ui.interacted()
                         onCropRegionChange(null)
                     },
                 )
             }
+
+            // VR 的操作放在左侧竖栏：底部居中的一排会压在画面下沿的正中
+            VrSideControls(
+                visible = chromeVisible && !isSeeking && vrEnabled && errorMessage == null,
+                canReset = vrMode?.isDefaultView == false,
+                projectionLabel = vrMode?.projection?.label.orEmpty(),
+                onCycleProjection = {
+                    ui.interacted()
+                    vrMode?.let { mode ->
+                        val next = mode.nextProjection()
+                        onVrModeChange(next)
+                        // 按钮只剩图标，换到哪种格式由中央读数报一下，用户不用记住轮换顺序
+                        ui.flash(
+                            CenterIndicator(
+                                Icons.AutoMirrored.Filled._360,
+                                next.projection.label,
+                                tr(
+                                    "投影格式 ${next.projection.label}",
+                                    "Projection ${next.projection.label}",
+                                    "投影形式 ${next.projection.label}",
+                                    "투영 형식 ${next.projection.label}",
+                                    "投影格式 ${next.projection.label}",
+                                ),
+                            ),
+                        )
+                    }
+                },
+                onReset = {
+                    ui.interacted()
+                    vrMode?.let { onVrModeChange(it.resetView()) }
+                },
+                onExit = {
+                    ui.interacted()
+                    vrMode?.let { onVrModeChange(it.copy(enabled = false)) }
+                },
+                modifier = Modifier.align(Alignment.CenterStart),
+            )
 
             AnimatedVisibility(
                 visible = chromeVisible,
@@ -343,20 +451,23 @@ fun MobilePlayerControls(
                         episodeLabel = episodeLabel,
                         isLocalPlayback = isLocalPlayback,
                         onBackClick = onBack,
+                        showTitle = !embedded,
+                        compact = embedded,
                         onTracksClick = {
                             ui.interacted()
                             ui.openSheet = PlayerSheet.Tracks
-                        }.takeIf { hasTracksEntry },
+                        }.takeIf { hasTracksEntry && !embedded },
                         onStatsClick = {
                             ui.interacted()
                             ui.openSheet = PlayerSheet.Stats
-                        }.takeIf { playbackStats != null },
+                        }.takeIf { playbackStats != null && !embedded },
                         onSettingsClick = {
                             ui.interacted()
                             ui.openSheet = PlayerSheet.Settings
                         }.takeIf {
                             hasTracksEntry || fileActions.isNotEmpty() || playbackSpeed != null ||
-                                qualityOptions.isNotEmpty() || aspectRatio != null || onSeekStepChange != null
+                                qualityOptions.isNotEmpty() || aspectRatio != null || onSeekStepChange != null ||
+                                vrMode != null
                         },
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -381,7 +492,8 @@ fun MobilePlayerControls(
                         isFullscreen = isFullscreen,
                         thumbOnHoverOnly = seekThumbOnHoverOnly,
                         positionMillis = positionMillis,
-                        previewPositionMillis = seekPreviewMillis,
+                        previewPositionMillis = embeddedScrubPositionMillis ?: seekPreviewMillis,
+                        seekPreview = shownSeekPreview,
                         durationMillis = durationMillis,
                         bufferedPositionMillis = bufferedPositionMillis,
                         playbackSpeed = playbackSpeed,
@@ -407,22 +519,61 @@ fun MobilePlayerControls(
                             ui.interacted()
                             ui.isSpeedPopupOpen = it
                         },
+                        qualityOptions = qualityOptions,
+                        currentQuality = currentQuality,
+                        isQualityPopupOpen = ui.isQualityPopupOpen,
+                        onQualityPopupOpenChange = {
+                            ui.interacted()
+                            ui.isQualityPopupOpen = it
+                        },
+                        onQualityChange = {
+                            ui.interacted()
+                            onQualityChange(it)
+                        },
+                        isMoreMenuOpen = ui.isMoreMenuOpen,
+                        onMoreMenuOpenChange = {
+                            ui.interacted()
+                            ui.isMoreMenuOpen = it
+                        },
                         onSpeedChange = {
                             ui.interacted()
                             onSpeedChange(it)
                         },
                         onEpisodesClick = { ui.openSheet = PlayerSheet.Episodes },
-                        onRotate = rotationDegrees?.let { degrees ->
+                        vrMode = vr,
+                        onVrToggle = vr?.let { current ->
+                            {
+                                ui.interacted()
+                                onVrModeChange(current.toggled(title))
+                            }
+                        },
+                        onRotate = rotationDegrees?.takeIf { !embedded }?.let { degrees ->
                             {
                                 ui.interacted()
                                 onRotationChange((degrees + 90) % 360)
                             }
                         },
+                        showFullscreenToggle = showFullscreenToggle,
+                        isPlaying = isPlaying,
+                        onPlayPause = {
+                            ui.interacted()
+                            onPlayPause()
+                        },
+                        onTracksClick = {
+                            ui.interacted()
+                            ui.openSheet = PlayerSheet.Tracks
+                        }.takeIf { hasTracksEntry && embedded },
+                        onStatsClick = {
+                            ui.interacted()
+                            ui.openSheet = PlayerSheet.Stats
+                        }.takeIf { playbackStats != null && embedded },
+                        embedded = embedded,
                         onToggleFullscreen = {
                             ui.interacted()
                             onToggleFullscreen()
                         },
                         onScrubbingChange = { ui.isScrubbing = it },
+                        onScrubPreview = { barScrubPositionMillis = it },
                         volume = volumeLevel,
                         onVolumeChange = {
                             ui.interacted()
@@ -444,6 +595,32 @@ fun MobilePlayerControls(
                 }
             }
 
+            if (embedded && errorMessage == null && !ui.isEditingCropRegion && !ui.isLocked) {
+                val barEmphasized = chromeVisible || embeddedScrubPositionMillis != null || seekPreviewMillis != null
+                PlayerSeekBar(
+                    positionMillis = positionMillis,
+                    previewMillis = seekPreviewMillis,
+                    seekPreview = shownSeekPreview,
+                    durationMillis = durationMillis,
+                    bufferedPositionMillis = bufferedPositionMillis,
+                    onSeek = {
+                        ui.interacted()
+                        onSeek(it)
+                    },
+                    thumbOnHoverOnly = false,
+                    relativeTouchScrub = true,
+                    onScrub = { target ->
+                        embeddedScrubPositionMillis = target
+                        if (target != null) ui.interacted()
+                    },
+                    edgeAligned = true,
+                    emphasized = barEmphasized,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth(),
+                )
+            }
+
             PlayerHud(
                 indicator = if (ui.isEditingCropRegion) null else hudIndicator,
                 modifier = Modifier
@@ -451,6 +628,15 @@ fun MobilePlayerControls(
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
                     .padding(top = HUD_TOP_PADDING),
             )
+
+            if (compactLoadingVisible) {
+                CompactMediaLoadingIndicator(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End))
+                        .padding(12.dp),
+                )
+            }
 
             PlayerCenterControls(
                 visible = centerVisible,
@@ -469,7 +655,7 @@ fun MobilePlayerControls(
             )
 
             AnimatedVisibility(
-                visible = ui.controlsVisible && errorMessage == null && !ui.isEditingCropRegion,
+                visible = ui.controlsVisible && !embedded && errorMessage == null && !ui.isEditingCropRegion,
                 enter = fadeIn(motion.defaultEffectsSpec()),
                 exit = fadeOut(motion.fastEffectsSpec()),
                 modifier = Modifier
@@ -522,7 +708,11 @@ fun MobilePlayerControls(
                 playbackSpeed = playbackSpeed,
                 qualityOptions = qualityOptions,
                 currentQuality = currentQuality,
-                aspectRatio = aspectRatio,
+                // VR 的透视投影按窗口铺满，画面比例与框选填充此时都没有意义，整节先藏起来
+                aspectRatio = if (vrEnabled) null else aspectRatio,
+                vrMode = vrMode,
+                decodeMode = decodeMode,
+                onDecodeModeChange = onDecodeModeChange,
                 seekStepSeconds = seekStepSeconds,
                 longPressSpeed = longPressSpeed,
                 audioTracks = audioTracks,
@@ -535,6 +725,7 @@ fun MobilePlayerControls(
                 onSpeedChange = onSpeedChange,
                 onQualityChange = onQualityChange,
                 onAspectRatioChange = onAspectRatioChange,
+                onVrModeChange = onVrModeChange,
                 onBeginCropEdit = { ui.beginCropEdit(aspectRatio, onAspectRatioChange) },
                 onSeekStepChange = onSeekStepChange,
                 onLongPressSpeedChange = onLongPressSpeedChange,

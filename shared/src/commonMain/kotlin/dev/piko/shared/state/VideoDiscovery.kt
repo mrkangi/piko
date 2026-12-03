@@ -11,6 +11,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -33,7 +35,8 @@ internal fun FileStat.isDiscoverableImage(): Boolean = isPreviewableImage() && !
 internal fun FileStat.isDiscoverableGalleryMedia(includeImages: Boolean = true): Boolean =
     isDiscoverableVideo() || (includeImages && isDiscoverableImage())
 
-internal fun FileStat.hasGalleryCover(): Boolean = dev.piko.shared.data.LocalLocation.isLocal(id) || thumbnailLink.isNotBlank() || hash.isNotBlank()
+internal fun FileStat.hasGalleryCover(): Boolean =
+    dev.piko.shared.data.VirtualLocation.isVirtual(id) || thumbnailLink.isNotBlank() || hash.isNotBlank()
 
 /** 显式选中的文件也能只借用作品归属，不必套用信息流的样片过滤。 */
 suspend fun analyzeVideoFolder(folderId: String, files: List<FileStat>): VideoFolderBatch = withContext(Dispatchers.Default) {
@@ -63,20 +66,24 @@ suspend fun analyzeVideoFolder(folderId: String, files: List<FileStat>): VideoFo
  * 仍使用 listBrowsable 的清单投影、内部目录过滤和共享缓存。
  */
 class VideoDiscovery internal constructor(
-    rootId: String,
+    private val rootId: String,
     private var readFolder: suspend (String) -> Result<List<FileStat>>,
     private val random: Random = Random,
+    private val prefetchIndex: suspend (String) -> Unit = {},
 ) {
     constructor(driveRepo: PikoDriveRepository, account: String, rootId: String, random: Random = Random) : this(
         rootId,
         driveRepo.browsableReader(account) ?: { throw CancellationException("Account changed") },
         random,
+        driveRepo::prefetchLanIndex,
     )
 
     private val level = ArrayDeque<String>().apply { add(rootId) }
     private val nextLevel = mutableListOf<String>()
     private val enqueued = hashSetOf(rootId)
     private val failures = linkedMapOf<String, Throwable>()
+    private val indexGate = Mutex()
+    private var indexPrefetched = false
 
     val hasPending: Boolean get() = level.isNotEmpty() || nextLevel.isNotEmpty()
     internal val folderIds: Set<String> get() = enqueued.toSet()
@@ -85,13 +92,15 @@ class VideoDiscovery internal constructor(
 
     suspend fun next(): VideoFolderBatch? {
         currentCoroutineContext().ensureActive()
+        prefetchIndexOnce()
         if (level.isEmpty()) {
             level.addAll(nextLevel.shuffled(random))
             nextLevel.clear()
         }
         val id = level.firstOrNull() ?: return null
         val batch = readBatch(id)
-        level.removeFirst()
+        // readBatch 期间刷新可能已经把这个目录 forget 掉；不能再假定它还在队首。
+        level.remove(id)
         return batch
     }
 
@@ -102,6 +111,7 @@ class VideoDiscovery internal constructor(
     suspend fun nextBatch(maxFolders: Int, concurrency: Int = 8): List<VideoFolderBatch> {
         if (maxFolders <= 0) return emptyList()
         currentCoroutineContext().ensureActive()
+        prefetchIndexOnce()
         if (level.isEmpty()) {
             level.addAll(nextLevel.shuffled(random))
             nextLevel.clear()
@@ -126,7 +136,10 @@ class VideoDiscovery internal constructor(
                 }
             }.awaitAll()
         }
-        repeat(takeCount) { level.removeFirst() }
+        // 等待列目录期间 refreshFolders 可能已 forget 这些目录（issue: 本地挂载目录点瀑布流闪退）。
+        // 这里只能按 id 移除还在队列里的项，不能假定数量没变；被取消的旧批次也不再改动遍历状态。
+        currentCoroutineContext().ensureActive()
+        targets.forEach { level.remove(it) }
         return fetched.map { (id, batch) ->
             if (batch.failure != null) {
                 failures[id] = batch.failure
@@ -164,6 +177,15 @@ class VideoDiscovery internal constructor(
             if (enqueued.add(folder.id)) nextLevel += folder.id
         }
         return batch
+    }
+
+    private suspend fun prefetchIndexOnce() {
+        if (indexPrefetched) return
+        indexGate.withLock {
+            if (indexPrefetched) return@withLock
+            runCatching { prefetchIndex(rootId) }
+            indexPrefetched = true
+        }
     }
 
     fun forgetFolders(ids: Set<String>) {

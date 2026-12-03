@@ -18,11 +18,16 @@ import dev.piko.shared.log.PikoLog
 import dev.piko.shared.media.player.ExternalSubtitle
 import dev.piko.shared.media.player.MPV_SUBTITLE_LANGUAGES
 import dev.piko.shared.media.player.MediaTrack
+import dev.piko.shared.media.player.MpvVrShader
+import dev.piko.shared.media.player.MpvVrShaderSession
 import dev.piko.shared.media.player.PlaybackBackend
 import dev.piko.shared.media.player.PlaybackBackendEvent
+import dev.piko.shared.media.player.PlaybackBuffering
 import dev.piko.shared.media.player.PlaybackTarget
 import dev.piko.shared.media.player.PlayerAspectRatio
+import dev.piko.shared.media.player.VideoDecodeMode
 import dev.piko.shared.media.player.VideoCropRegion
+import dev.piko.shared.media.player.VrModeState
 import dev.piko.shared.media.player.mpvSubtitleAddCommands
 import dev.piko.shared.media.player.mpvSubtitleSelectCommand
 import dev.piko.shared.media.player.readMpvTracks
@@ -38,6 +43,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.ceil
 
 /**
  * libmpv 的播放后端。
@@ -58,6 +64,10 @@ internal class MpvPlaybackBackend(
     private val headless: Boolean = false,
     /** 设置里的「硬件解码」，见 PikoUserPreferences.hardwareDecodingFlow。 */
     private val hardwareDecoding: Boolean = true,
+    /** 设置里的「兼容硬解」：直接用 mediacodec-copy，见 PikoUserPreferences.compatibleHardwareDecodingFlow。 */
+    compatibleHardwareDecoding: Boolean = false,
+    /** 多窗口同时播放：每路少囤一些，3 路加起来不把堆和显存顶满。 */
+    private val reducedCache: Boolean = false,
 ) : PlaybackBackend, MPVLib.EventObserver, MPVLib.LogObserver {
 
     private val mpv: MPVLib = MPVLib.create(context) ?: error(tr("libmpv 初始化失败", "libmpv initialization failed", "libmpvの初期化に失敗しました", "libmpv 초기화 실패", "libmpv 初始化失敗"))
@@ -84,6 +94,31 @@ internal class MpvPlaybackBackend(
     private var currentVolume by mutableFloatStateOf(1f)
     override val volume: Float get() = currentVolume
 
+    // VR 着色器在 config-dir 下，init 里写好；写不进去就不给入口
+    @Volatile private var vrShaderSession: MpvVrShaderSession? = null
+    override val supportsVrMode: Boolean get() = !preview && !headless && vrShaderSession?.isAvailable == true
+    private var currentVrMode by mutableStateOf(VrModeState())
+    override val vrMode: VrModeState get() = currentVrMode
+    private enum class VrTransport { Params, Texture }
+
+    // 以下字段只在 mpv-calls 线程上读写
+    private var vrShaderLoaded = false
+    private var vrVoRequested = false
+    private var vrTransport: VrTransport? = null
+    private var vrPassSize: Pair<Int, Int>? = null
+    private var vrPassInitialized = false
+    private var vrLastShaderOpts: String? = null
+    private var vrLoggedOutput: String? = null
+    @Volatile private var vrObservedVo: String? = null
+    @Volatile private var vrSurfaceWidth = 0
+    @Volatile private var vrSurfaceHeight = 0
+    @Volatile private var vrUniformUnavailable = false
+    private val vrApplyQueue = VrApplyQueue(
+        execute = { task -> onMpv(task) },
+        stopped = { released || destroyed },
+        apply = ::applyVrRequest,
+    )
+
     override var audioTracks by mutableStateOf<List<MediaTrack>>(emptyList())
         private set
     override var subtitleTracks by mutableStateOf<List<MediaTrack>>(emptyList())
@@ -96,6 +131,17 @@ internal class MpvPlaybackBackend(
     // 当前文件的外挂字幕，等 FILE_LOADED 再挂：loadfile 之前 sub-add 会挂到上一个文件上
     @Volatile private var pendingSubtitles: List<ExternalSubtitle> = emptyList()
 
+    // 单个视频的解码方式：设置页给的是默认值，播放页可按文件改。按 per-file 选项传，不重开 mpv 句柄
+    @Volatile private var currentDecodeMode: VideoDecodeMode = when {
+        !hardwareDecoding -> VideoDecodeMode.Software
+        compatibleHardwareDecoding -> VideoDecodeMode.Compatible
+        else -> VideoDecodeMode.Auto
+    }
+
+    // 预览播放器按实测码率调整解复用缓存；整片播放器沿用 tuneBuffering 的固定预算。
+    @Volatile private var mediaBytesPerSecond: Long? = null
+    @Volatile private var bufferAheadSeconds: Int = if (preview) PREVIEW_CACHE_SECONDS else 0
+
     // 最近一次 loadfile 已到 FILE_LOADED。手动挂的字幕据此决定立即 sub-add 还是排进上面那一批
     @Volatile var fileLoaded = false
         private set
@@ -103,6 +149,9 @@ internal class MpvPlaybackBackend(
     private var isLoadingFile by mutableStateOf(false)
     private var isSeeking by mutableStateOf(false)
     private var isPausedForCache by mutableStateOf(false)
+
+    // paused-for-cache 每次由假变真计一次。详情面板据此区分卡在取流还是排帧/解码
+    @Volatile private var cacheStallCount = 0
 
     private val _events = MutableSharedFlow<PlaybackBackendEvent>(extraBufferCapacity = 16)
     override val events: Flow<PlaybackBackendEvent> = _events.asSharedFlow()
@@ -139,15 +188,17 @@ internal class MpvPlaybackBackend(
 
     init {
         val configDir = MpvConfig.prepare(context)
+        vrShaderSession = if (preview || headless) null else MpvVrShaderSession(configDir)
         // 读取 config-dir 下的 fonts.conf 需要 config=yes；目录里没有 mpv.conf，不会读到别的配置
         mpv.setOptionString("config", "yes")
         mpv.setOptionString("config-dir", configDir.absolutePath)
         mpv.setOptionString("vo", if (headless) "null" else VIDEO_OUTPUT)
         mpv.setOptionString("gpu-context", "android")
         mpv.setOptionString("opengl-es", "yes")
+        mpv.setOptionString("gpu-dumb-mode", "no")
         // 零拷贝的 mediacodec 走 AImageReader 与 vo=gpu 互通；不支持的编码（wmv3、rv40 等）
         // 自动落回软解，这正是换 mpv 的目的
-        mpv.setOptionString("hwdec", if (hardwareDecoding) "mediacodec,mediacodec-copy" else "no")
+        mpv.setOptionString("hwdec", hwdecPropertyOf(currentDecodeMode))
         mpv.setOptionString("hwdec-codecs", "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1")
         mpv.setOptionString("ao", "audiotrack,opensles")
         mpv.setOptionString("idle", "yes")
@@ -182,12 +233,16 @@ internal class MpvPlaybackBackend(
             if (keyframeStart) mpv.setOptionString("hr-seek", "no")
             // 字节上限对低码率的流不够：720P 转码约 120 KB/s，8 MiB 是一分多钟。预渲染的播放器暂停着
             // 也会读满它，把下一段的预取挤慢，所以再按时长卡一道
-            mpv.setOptionString("cache-secs", "8")
+            mpv.setOptionString("cache-secs", "$PREVIEW_CACHE_SECONDS")
             mpv.setOptionString("demuxer-max-bytes", "${8 * MIB}")
             mpv.setOptionString("demuxer-max-back-bytes", "${4 * MIB}")
+            // 码率高于缓存供给时，攒够两秒再恢复，避免 loading→播一秒→loading 的锯齿
+            mpv.setOptionString("cache-pause-wait", "2")
         } else {
-            mpv.setOptionString("demuxer-max-bytes", "${48 * MIB}")
-            mpv.setOptionString("demuxer-max-back-bytes", "${16 * MIB}")
+            mpv.setOptionString("demuxer-max-bytes", "${(if (reducedCache) 24 else 48) * MIB}")
+            mpv.setOptionString("demuxer-max-back-bytes", "${(if (reducedCache) 8 else 16) * MIB}")
+            // 卡顿后重新攒够 2 秒才继续，避免在供流边缘反复 loading→播一秒→loading
+            mpv.setOptionString("cache-pause-wait", "2")
         }
         mpv.addObserver(this)
         mpv.addLogObserver(this)
@@ -222,6 +277,8 @@ internal class MpvPlaybackBackend(
             mpv.observeProperty("aid", MpvFormat.MPV_FORMAT_STRING)
             mpv.observeProperty("sid", MpvFormat.MPV_FORMAT_STRING)
             mpv.observeProperty("hwdec-current", MpvFormat.MPV_FORMAT_STRING)
+            // VO 切换是异步的；VR 里靠这个回调从纹理回退路径切到 gpu-next 的参数路径
+            mpv.observeProperty("current-vo", MpvFormat.MPV_FORMAT_STRING)
         }
     }
 
@@ -245,8 +302,10 @@ internal class MpvPlaybackBackend(
         positionMillis = startMillis.coerceAtLeast(0L)
         durationMillis = 0L
         bufferedPositionMillis = 0L
-        // mpv 0.38 起 loadfile 的第三个参数是插入位置，逐文件选项放在第四个
-        val command = arrayOf("loadfile", uri, "replace", "-1", "start=$start")
+        // mpv 0.38 起 loadfile 的第三个参数是插入位置，逐文件选项放在第四个。
+        // 解码方式只作用于这一个文件，不必重开 mpv 句柄
+        val perFileOptions = "start=$start,hwdec=${hwdecOptionOf(currentDecodeMode)}"
+        val command = arrayOf("loadfile", uri, "replace", "-1", perFileOptions)
         if (surfaceAttached || headless) {
             issueLoad(command)
         } else {
@@ -356,23 +415,28 @@ internal class MpvPlaybackBackend(
                 }
 
                 PlayerAspectRatio.RegionCrop -> {
-                    val vAspect = videoAspect?.takeIf { it.isFinite() && it > 0f } ?: (16f / 9f)
-                    val cAspect = region.safeContainerAspect.takeIf { it > 0f } ?: vAspect
-                    val fitW = if (cAspect > vAspect) vAspect / cAspect else 1f
-                    val fitH = if (cAspect > vAspect) 1f else cAspect / vAspect
-                    val scale = maxOf(1f / (fitW * region.width), 1f / (fitH * region.height))
-                    val zoom = ln(scale.toDouble()) / ln(2.0)
-                    val panX = (0.5f - region.centerX).toDouble()
-                    val panY = (0.5f - region.centerY).toDouble()
-                    mpv.setPropertyString("keepaspect", "yes")
-                    mpv.setPropertyDouble("panscan", 0.0)
-                    mpv.setPropertyDouble("video-zoom", zoom)
-                    mpv.setPropertyDouble("video-pan-x", panX)
-                    mpv.setPropertyDouble("video-pan-y", panY)
+                    applyRegionCropOnMpv(region)
                 }
             }
         }
         currentAspectRatio = mode
+    }
+
+    /** 框选填充的缩放与平移。只在 mpv-calls 线程上调用。 */
+    private fun applyRegionCropOnMpv(region: VideoCropRegion) {
+        val vAspect = videoAspect?.takeIf { it.isFinite() && it > 0f } ?: (16f / 9f)
+        val cAspect = region.safeContainerAspect.takeIf { it > 0f } ?: vAspect
+        val fitW = if (cAspect > vAspect) vAspect / cAspect else 1f
+        val fitH = if (cAspect > vAspect) 1f else cAspect / vAspect
+        val scale = maxOf(1f / (fitW * region.width), 1f / (fitH * region.height))
+        val zoom = ln(scale.toDouble()) / ln(2.0)
+        val panX = (0.5f - region.centerX).toDouble()
+        val panY = (0.5f - region.centerY).toDouble()
+        mpv.setPropertyString("keepaspect", "yes")
+        mpv.setPropertyDouble("panscan", 0.0)
+        mpv.setPropertyDouble("video-zoom", zoom)
+        mpv.setPropertyDouble("video-pan-x", panX)
+        mpv.setPropertyDouble("video-pan-y", panY)
     }
 
     override fun setCropRegion(region: VideoCropRegion?) {
@@ -385,17 +449,209 @@ internal class MpvPlaybackBackend(
         }
     }
 
+    override fun setVrMode(mode: VrModeState) {
+        if (!supportsVrMode || released) return
+        val next = mode.normalized()
+        if (next == currentVrMode) return
+        currentVrMode = next
+        vrApplyQueue.submit(next)
+    }
+
+    /** 只在 mpv-calls 线程上调用。 */
+    private fun applyVrRequest(request: VrApplyRequest) {
+        if (destroyed || released) return
+        val session = vrShaderSession ?: return
+        val mode = request.mode
+        if (mode.enabled) {
+            if (!vrVoRequested) {
+                // VR 投影参数走 vo=gpu-next 的 //!PARAM：拖动时只更新 glsl-shader-opts，
+                // 不重写文件、不重编译 GLSL。gpu 留在列表里作为兜底，真机不支持 libplacebo 时仍能出画面。
+                mpv.setPropertyString("vo", if (vrUniformUnavailable) VIDEO_OUTPUT else VR_VIDEO_OUTPUT)
+                mpv.command(arrayOf("no-osd", "change-list", "glsl-shaders", "clr", ""))
+                vrVoRequested = true
+                vrShaderLoaded = false
+                vrTransport = null
+                vrLastShaderOpts = null
+            }
+            // 已经建立 gpu-next 后，拖动只做一次属性写入；不读属性、不碰文件，也不重复绑定路径。
+            if (!request.refreshOutput && vrShaderLoaded && vrTransport == VrTransport.Params) {
+                applyVrShaderOpts(mode)
+                return
+            }
+            if (vrUniformUnavailable && request.refreshOutput && vrObservedVo != VIDEO_OUTPUT) {
+                mpv.setPropertyString("vo", VIDEO_OUTPUT)
+            }
+            val observedVo = vrObservedVo ?: mpv.getPropertyString("current-vo").also { vrObservedVo = it }
+            val transport = if (observedVo == "gpu-next" && !vrUniformUnavailable) {
+                VrTransport.Params
+            } else {
+                VrTransport.Texture
+            }
+            val pass = if (request.refreshOutput || !vrPassInitialized) refreshVrPassSize() else vrPassSize
+            val path = if (transport == VrTransport.Params) {
+                session.writeParamShader(pass?.first, pass?.second)
+            } else {
+                session.writeNext(mode, pass?.first, pass?.second)
+            } ?: return
+            if (!vrShaderLoaded) {
+                // 透视投影按窗口的实际宽高比算，画面要铺满窗口；框选填充留下的缩放会叠加在球面上，先清掉。
+                // 只在进入 VR 时写一次：拖动视角时每个触摸点都写这五项，每次都触发一次 vo 重新配置
+                mpv.setPropertyString("keepaspect", "no")
+                mpv.setPropertyDouble("panscan", 0.0)
+                mpv.setPropertyDouble("video-zoom", 0.0)
+                mpv.setPropertyDouble("video-pan-x", 0.0)
+                mpv.setPropertyDouble("video-pan-y", 0.0)
+            }
+            mpv.command(arrayOf("no-osd", "change-list", "glsl-shaders", "set", path))
+            vrTransport = transport
+            vrShaderLoaded = true
+            if (transport == VrTransport.Params) {
+                applyVrShaderOpts(mode, force = true)
+            } else {
+                vrLastShaderOpts = null
+            }
+            logVrOutput(transport, pass)
+        } else {
+            if (vrShaderLoaded || vrVoRequested) {
+                mpv.command(arrayOf("no-osd", "change-list", "glsl-shaders", "clr", ""))
+            }
+            if (vrVoRequested) mpv.setPropertyString("vo", VIDEO_OUTPUT)
+            vrShaderLoaded = false
+            vrVoRequested = false
+            vrTransport = null
+            vrPassSize = null
+            vrPassInitialized = false
+            vrLastShaderOpts = null
+            vrLoggedOutput = null
+            session.clear()
+            if (currentAspectRatio == PlayerAspectRatio.RegionCrop) {
+                currentCropRegion?.let(::applyRegionCropOnMpv)
+            } else {
+                mpv.setPropertyString("keepaspect", if (currentAspectRatio == PlayerAspectRatio.Stretch) "no" else "yes")
+                mpv.setPropertyDouble("panscan", if (currentAspectRatio == PlayerAspectRatio.Crop) 1.0 else 0.0)
+            }
+        }
+    }
+
+    private fun applyVrShaderOpts(mode: VrModeState, force: Boolean = false) {
+        val opts = MpvVrShader.shaderOptsOf(mode)
+        if (force || opts != vrLastShaderOpts) {
+            mpv.setPropertyString("glsl-shader-opts", opts)
+            vrLastShaderOpts = opts
+        }
+    }
+
+    private fun logVrOutput(transport: VrTransport, pass: Pair<Int, Int>?) {
+        val size = pass?.let { "${it.first}x${it.second}" } ?: "source"
+        val key = "$transport:$size"
+        if (key == vrLoggedOutput) return
+        vrLoggedOutput = key
+        val description = if (transport == VrTransport.Params) "gpu-next 参数" else "gpu 纹理"
+        PikoLog.d("Player", "VR 输出：$description，pass=$size")
+    }
+
+    /**
+     * 刷新 VR 着色器 pass 的渲染尺寸：常速取屏幕的 1.25 倍，高倍速收到 1:1（见
+     * [MpvVrShader.passScaleFor]），且不超过源分辨率。读不到尺寸时返回 null，退回按源分辨率渲染。
+     *
+     * `MAINPRESUB` 在放大之前执行，不限尺寸就是 8K 源逐像素跑；限定成可见视野大小后，
+     * 8K 片源每帧的着色像素少一个数量级。
+     */
+    private fun refreshVrPassSize(): Pair<Int, Int>? {
+        val outputWidth = vrSurfaceWidth.takeIf { it > 0 } ?: (runCatching { mpv.getPropertyInt("osd-width") }.getOrNull() ?: 0)
+        val outputHeight = vrSurfaceHeight.takeIf { it > 0 } ?: (runCatching { mpv.getPropertyInt("osd-height") }.getOrNull() ?: 0)
+        val sourceWidth = runCatching { mpv.getPropertyInt("video-params/w") }.getOrNull() ?: 0
+        val sourceHeight = runCatching { mpv.getPropertyInt("video-params/h") }.getOrNull() ?: 0
+        val scale = MpvVrShader.passScaleFor(currentSpeed)
+        vrPassInitialized = true
+        vrPassSize = if (outputWidth <= 0 || outputHeight <= 0) {
+            null
+        } else {
+            val width = ceil(outputWidth * scale).toInt().let { if (sourceWidth > 0) minOf(it, sourceWidth) else it }
+            val height = ceil(outputHeight * scale).toInt().let { if (sourceHeight > 0) minOf(it, sourceHeight) else it }
+            width to height
+        }
+        return vrPassSize
+    }
+
     override fun setVolume(volume: Float) {
         onMpv { mpv.setPropertyDouble("volume", volume.coerceIn(0f, 1f) * 100.0) }
     }
 
     /** 见 PreviewBackend.setBufferAhead。mpv 的缓存选项改了下一轮读即生效，不必重开文件。 */
     fun setBufferAhead(seconds: Int) {
-        onMpv { mpv.setPropertyString("cache-secs", "$seconds") }
+        bufferAheadSeconds = seconds
+        onMpv {
+            mpv.setPropertyString("cache-secs", "$seconds")
+            if (preview) applyPreviewBufferBudget()
+        }
+    }
+
+    /**
+     * 预览段按码率放宽解复用缓存。低码率仍停在 8 MiB；高码率原画按当前 cache-secs 折算，
+     * 最多 48 MiB，避免 8 MiB 只够零点几秒导致持续卡顿。
+     */
+    private fun applyPreviewBufferBudget() {
+        val bytes = PlaybackBuffering.previewForwardBytes(mediaBytesPerSecond, bufferAheadSeconds) ?: return
+        mpv.setPropertyString("demuxer-max-bytes", "$bytes")
+        mpv.setPropertyString("demuxer-max-back-bytes", "${PlaybackBuffering.previewBackBytes(bytes)}")
+    }
+
+    /**
+     * 按这一档的平均字节速率给解复用缓存定预算：目标为 [BUFFER_SECONDS] 秒的量，
+     * 低码率不低于 48 MiB，64 位设备最多 128 MiB，32 位设备封在 64 MiB。
+     * 码率未知（本地文件、探测不到时长）时维持构造函数里的默认值。
+     */
+    override fun tuneBuffering(mediaBytesPerSecond: Long?) {
+        val rate = mediaBytesPerSecond?.takeIf { it > 0L } ?: return
+        this.mediaBytesPerSecond = rate
+        if (preview) {
+            onMpv { applyPreviewBufferBudget() }
+            PikoLog.d(
+                "Player",
+                "预览缓冲预算 ${PlaybackBuffering.previewForwardBytes(rate, bufferAheadSeconds)?.div(MIB) ?: 0} MiB" +
+                    "（估算码率 ${rate / 1024} KB/s，cache ${bufferAheadSeconds}s）",
+            )
+            return
+        }
+        val ceiling = if (android.os.Process.is64Bit()) MAX_BUFFER_BYTES_64 else MAX_BUFFER_BYTES_32
+        val bytes = (rate * BUFFER_SECONDS).coerceIn(MIN_BUFFER_BYTES, ceiling)
+        onMpv {
+            mpv.setPropertyString("demuxer-max-bytes", "$bytes")
+            mpv.setPropertyString("demuxer-max-back-bytes", "${(bytes / 4).coerceAtLeast(MIN_BACK_BUFFER_BYTES)}")
+        }
+        PikoLog.d("Player", "缓冲预算 ${bytes / MIB} MiB（估算码率 ${rate / 1024} KB/s）")
     }
 
     fun bufferReport(): String? =
         if (released) null else "cache-secs=${mpv.getPropertyString("cache-secs")}，缓存 ${mpv.getPropertyString("demuxer-cache-duration")} 秒"
+
+    override fun preferCompatibleDecoding() {
+        if (!hardwareDecoding || currentDecodeMode != VideoDecodeMode.Auto) return
+        currentDecodeMode = VideoDecodeMode.Compatible
+        PikoLog.i("Player", "改用兼容硬解 mediacodec-copy，重新打开当前文件后生效")
+    }
+
+    override val decodeMode: VideoDecodeMode get() = currentDecodeMode
+
+    override val decodeModeOptions: List<VideoDecodeMode> =
+        if (preview) emptyList() else VideoDecodeMode.entries
+
+    override fun setDecodeMode(mode: VideoDecodeMode) {
+        if (preview || currentDecodeMode == mode) return
+        currentDecodeMode = mode
+        PikoLog.i("Player", "解码方式改为 $mode，重新打开当前文件后生效")
+    }
+
+    private fun hwdecOptionOf(mode: VideoDecodeMode): String = when (mode) {
+        // 逐文件选项按逗号分隔，值里不能再带逗号；Auto 只点零拷贝，解不了时 mpv 自己退软解
+        VideoDecodeMode.Auto -> "mediacodec"
+        VideoDecodeMode.Compatible -> "mediacodec-copy"
+        VideoDecodeMode.Software -> "no"
+    }
+
+    private fun hwdecPropertyOf(mode: VideoDecodeMode): String =
+        if (mode == VideoDecodeMode.Auto) "mediacodec,mediacodec-copy" else hwdecOptionOf(mode)
 
     override fun selectAudioTrack(id: String) {
         onMpv { mpv.setPropertyString("aid", id) }
@@ -444,6 +700,8 @@ internal class MpvPlaybackBackend(
     fun attachSurface(surface: Surface, initialWidth: Int = 0, initialHeight: Int = 0) {
         if (released) return
         attachedSurface = surface
+        vrSurfaceWidth = initialWidth
+        vrSurfaceHeight = initialHeight
         val restoreVideoOutput = videoOutputDisabled
         surfaceAttached = true
         videoOutputDisabled = false
@@ -455,14 +713,17 @@ internal class MpvPlaybackBackend(
             }
             mpv.setOptionString("force-window", "yes")
             if (restoreVideoOutput && !headless) {
-                mpv.setPropertyString("vo", VIDEO_OUTPUT)
-                if (hardwareDecoding) {
-                    mpv.setPropertyString("hwdec", "mediacodec,mediacodec-copy")
+                val targetVo = when {
+                    !currentVrMode.enabled || vrUniformUnavailable -> VIDEO_OUTPUT
+                    else -> VR_VIDEO_OUTPUT
                 }
+                mpv.setPropertyString("vo", targetVo)
+                mpv.setPropertyString("hwdec", hwdecPropertyOf(currentDecodeMode))
                 val targetVid = vidBeforeDetach.ifBlank { "auto" }
                 mpv.setPropertyString("vid", targetVid)
                 needsPausedRedrawOnResize = true
             }
+            if (currentVrMode.enabled) vrApplyQueue.submit(currentVrMode, refreshOutput = true)
         }
         pendingLoad?.let {
             pendingLoad = null
@@ -472,8 +733,14 @@ internal class MpvPlaybackBackend(
 
     fun setSurfaceSize(width: Int, height: Int) {
         if (released || !surfaceAttached) return
+        val sizeChanged = vrSurfaceWidth != width || vrSurfaceHeight != height
+        vrSurfaceWidth = width
+        vrSurfaceHeight = height
         onMpv {
             mpv.setPropertyString("android-surface-size", "${width}x$height")
+            if (currentVrMode.enabled && sizeChanged) {
+                vrApplyQueue.submit(currentVrMode, refreshOutput = true)
+            }
             if (needsPausedRedrawOnResize) {
                 needsPausedRedrawOnResize = false
                 // 切后台时 ON_STOP 会把播放器暂停，新建的 Surface 尚未收到任何渲染帧；尺寸设好后主动原位重绘一帧，消除切回黑屏
@@ -583,6 +850,7 @@ internal class MpvPlaybackBackend(
             try {
                 destroyed = true
                 mpv.destroy()
+                vrShaderSession?.clear()
             } finally {
                 destroyCompleted.complete(Unit)
             }
@@ -595,7 +863,10 @@ internal class MpvPlaybackBackend(
     fun readIntProperty(name: String): Int? = if (released) null else mpv.getPropertyInt(name)
 
     // 属性在当前文件上不存在时（例如没有音轨）当作读不到，不让面板因一项读失败整个出错
-    override fun mpvProperty(name: String): String? = runCatching { readStringProperty(name) }.getOrNull()
+    override fun mpvProperty(name: String): String? = when (name) {
+        CACHE_STALLS_PROPERTY -> cacheStallCount.toString()
+        else -> runCatching { readStringProperty(name) }.getOrNull()
+    }
 
     private fun issueLoad(command: Array<String>) {
         supersededLoads = issuedLoads
@@ -653,7 +924,15 @@ internal class MpvPlaybackBackend(
                     bufferedPositionMillis = millis
                 }
             }
-            "speed" -> currentSpeed = value.toFloat()
+            "speed" -> {
+                val previousScale = MpvVrShader.passScaleFor(currentSpeed)
+                currentSpeed = value.toFloat()
+                // pass 尺寸写在着色器文件的 //!WIDTH/HEIGHT 里，跨过高倍速阈值必须重写一次；
+                // 只在阈值两侧切换，1.25x → 1.5x 这类同侧的改动不会重编译着色器
+                if (currentVrMode.enabled && MpvVrShader.passScaleFor(currentSpeed) != previousScale) {
+                    vrApplyQueue.submit(currentVrMode, refreshOutput = true)
+                }
+            }
             "volume" -> currentVolume = (value / 100).toFloat().coerceIn(0f, 1f)
             "video-params/aspect" -> {
                 rawAspect = value
@@ -665,7 +944,10 @@ internal class MpvPlaybackBackend(
     override fun eventProperty(property: String, value: Boolean) {
         when (property) {
             "pause" -> isPlaying = !value
-            "paused-for-cache" -> isPausedForCache = value
+            "paused-for-cache" -> {
+                if (value && !isPausedForCache) cacheStallCount += 1
+                isPausedForCache = value
+            }
             "eof-reached" -> if (value) _events.tryEmit(PlaybackBackendEvent.Ended)
         }
     }
@@ -673,6 +955,12 @@ internal class MpvPlaybackBackend(
     override fun eventProperty(property: String, value: String) {
         if (property == "aid" || property == "sid") refreshTracks()
         else if (property == "hwdec-current" && fileLoaded) logDecoderState("hwdec-change")
+        else if (property == "current-vo") {
+            vrObservedVo = value
+            if (currentVrMode.enabled && !released && !destroyed) {
+                vrApplyQueue.submit(currentVrMode, refreshOutput = true)
+            }
+        }
     }
 
     private fun logDecoderState(trigger: String) {
@@ -691,7 +979,7 @@ internal class MpvPlaybackBackend(
         }
         val summary = "mpv 解码状态（preview=$preview, load=#$issuedLoads, surface=#$surfaceGeneration, $trigger）：" +
             "codec=${codec.ifEmpty { "unknown" }}, ${w}x$h, vo=${vo.ifEmpty { "none" }}, 硬解：$hwdec"
-        if (hardwareDecoding && !headless && (hwdec == "no" || hwdec == "none") && codec.isNotEmpty()) {
+        if (currentDecodeMode != VideoDecodeMode.Software && !headless && (hwdec == "no" || hwdec == "none") && codec.isNotEmpty()) {
             PikoLog.w("Player", summary)
         } else {
             PikoLog.d("Player", summary)
@@ -705,6 +993,7 @@ internal class MpvPlaybackBackend(
             MpvEvent.MPV_EVENT_FILE_LOADED -> {
                 fileLoaded = true
                 attachPendingSubtitles()
+                if (currentVrMode.enabled) vrApplyQueue.submit(currentVrMode, refreshOutput = true)
             }
             MpvEvent.MPV_EVENT_SEEK -> isSeeking = true
             MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
@@ -731,6 +1020,14 @@ internal class MpvPlaybackBackend(
     override fun logMessage(prefix: String, level: Int, text: String) {
         // 回调里是 v 级别的全量日志，只留错误作为失败原因
         if (level <= MPV_LOG_LEVEL_ERROR) lastErrorLog = "$prefix: ${text.trim()}"
+        if (level <= MPV_LOG_LEVEL_ERROR && !released && currentVrMode.enabled && !vrUniformUnavailable &&
+            vrObservedVo == "gpu-next" && isVrShaderFailure(prefix, text)
+        ) {
+            // 每个播放器实例只回退一次，避免参数着色器持续失败时在两个 VO 之间来回切
+            vrUniformUnavailable = true
+            PikoLog.w("Player", "VR 参数着色器不可用，回退 gpu 纹理路径（$prefix）")
+            vrApplyQueue.submit(currentVrMode, refreshOutput = true)
+        }
         // 警告以上进应用日志。坏流会逐包刷同几句，最近记过的不再记，免得挤掉日志里别的内容。
         // 只比上一句不够：从切片开头解到第一个关键帧前，HEVC 解码器每个包交替报「PPS id out of range」
         // 与「Skipping invalid undecodable NALU」，一段就是几百行
@@ -741,6 +1038,18 @@ internal class MpvPlaybackBackend(
                 PikoLog.log(if (level <= MPV_LOG_LEVEL_ERROR) LogLevel.ERROR else LogLevel.WARN, "mpv", line, null)
             }
         }
+    }
+
+    private fun isVrShaderFailure(prefix: String, text: String): Boolean {
+        val source = prefix.lowercase(Locale.ROOT)
+        val message = text.lowercase(Locale.ROOT)
+        val failed = listOf("fail", "error", "invalid", "missing", "unrecognized").any(message::contains)
+        if (!failed) return false
+        val parameterFailure = "piko_" in message || "//!param" in message ||
+            "variable type" in message || "variable data" in message || "initial parameter" in message
+        if (parameterFailure) return true
+        return ("shader" in message || "hook" in message) &&
+            ("gpu-next" in source || "libplacebo" in source)
     }
 
     // 只在 mpv 的日志线程上读写。按加入先后排，满了挤掉最早的
@@ -756,16 +1065,26 @@ internal class MpvPlaybackBackend(
 
     private companion object {
         const val VIDEO_OUTPUT = "gpu"
+        /** 进入 VR 时优先 gpu-next；没有 libplacebo 的设备自动回落 gpu。 */
+        const val VR_VIDEO_OUTPUT = "gpu-next,gpu"
 
         // SurfaceRedrawGate 的顺序标记。事件只带编号不带内容，没有加载脚本，收到的 client-message 只会是它
         const val REDRAW_MARKER = "piko-redraw"
 
         const val MIB = 1024 * 1024
+
+        // 播放详情面板的自定义属性：缓冲停等次数，由 paused-for-cache 计数而来
+        const val CACHE_STALLS_PROPERTY = "piko-cache-stalls"
+        const val BUFFER_SECONDS = 25L
+        const val MIN_BUFFER_BYTES = 48L * MIB
+        const val MIN_BACK_BUFFER_BYTES = 16L * MIB
+        const val MAX_BUFFER_BYTES_64 = 128L * MIB
+        const val MAX_BUFFER_BYTES_32 = 64L * MIB
+        const val PREVIEW_CACHE_SECONDS = 8
         const val CALL_THREAD_IDLE_SECONDS = 5L
         const val PREVIEW_PROBE_BYTES = 1024 * 1024
         const val PREVIEW_ANALYZE_SECONDS = 1
         const val POSITION_GRANULARITY_MILLIS = 250L
-
         // mpv_log_level 的 MPV_LOG_LEVEL_ERROR。1.0.0 的构件没带 MpvLogLevel 常量类
         const val MPV_LOG_LEVEL_ERROR = 20
         const val MPV_LOG_LEVEL_WARN = 30
