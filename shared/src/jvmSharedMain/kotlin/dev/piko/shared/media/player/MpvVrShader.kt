@@ -118,18 +118,22 @@ object MpvVrShader {
             append(hookSource(uniformParams = true, passWidth = passWidth, passHeight = passHeight))
         }
 
-    /** 把当前视角编码成 `glsl-shader-opts` 的键值串。只在 `vo=gpu-next` 下有实际作用。 */
-    fun shaderOptsOf(mode: VrModeState): String {
+    /**
+     * 把当前视角编码成 `glsl-shader-opts` 的键值串。只在 `vo=gpu-next` 下有实际作用。
+     * [shaderName] 非空时给每个参数加 `<shaderName>/` 前缀，只下发给这一份着色器。
+     */
+    fun shaderOptsOf(mode: VrModeState, shaderName: String? = null): String {
         val state = mode.normalized()
         fun Float.opt(): String = String.format(Locale.ROOT, "%.6f", this)
+        val prefix = shaderName?.let { "$it/" } ?: ""
         return listOf(
-            "piko_fov=${state.fovDegrees.toRadians().opt()}",
-            "piko_yaw=${state.yawRadians.opt()}",
-            "piko_pitch=${state.pitchRadians.opt()}",
-            "piko_roll=${state.rollRadians.opt()}",
-            "piko_fisheye_fov=${state.fisheyeFovDegrees.toRadians().opt()}",
-            "piko_projection=${state.projection.shaderValue}",
-            "piko_eye=${state.eye.shaderValue}",
+            "${prefix}piko_fov=${state.fovDegrees.toRadians().opt()}",
+            "${prefix}piko_yaw=${state.yawRadians.opt()}",
+            "${prefix}piko_pitch=${state.pitchRadians.opt()}",
+            "${prefix}piko_roll=${state.rollRadians.opt()}",
+            "${prefix}piko_fisheye_fov=${state.fisheyeFovDegrees.toRadians().opt()}",
+            "${prefix}piko_projection=${state.projection.shaderValue}",
+            "${prefix}piko_eye=${state.eye.shaderValue}",
         ).joinToString(",")
     }
 

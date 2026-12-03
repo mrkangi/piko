@@ -134,6 +134,18 @@ interface PlaybackBackend {
      */
     fun setVrMode(mode: VrModeState) = Unit
 
+    /** 为 true 时播放页给出「画面」入口。Tier A 的均衡器属性不依赖用户着色器。 */
+    val supportsVideoEffects: Boolean get() = false
+
+    /** 当前调色、滤镜与美颜。不支持的后端恒为默认值。 */
+    val videoEffects: VideoEffects get() = VideoEffects()
+
+    /**
+     * 应用画面效果。亮度/对比度/饱和度/伽马/色相与去色带直接写 mpv 属性；
+     * 色温、色调、暗角、颗粒、锐化与美颜按需挂载用户着色器。换文件后由后端在加载完成时重放。
+     */
+    fun setVideoEffects(effects: VideoEffects) = Unit
+
     fun stop()
 
     /**

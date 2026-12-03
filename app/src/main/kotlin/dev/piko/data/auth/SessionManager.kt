@@ -145,6 +145,7 @@ class SessionManager(private val context: Context) : PikoUserPreferences {
         val PER_FOLDER_SORT_ENABLED = booleanPreferencesKey("per_folder_sort_enabled")
         val FOLDER_SORT_ORDERS = stringPreferencesKey("folder_sort_orders")
         val LOCAL_MOUNTS = stringPreferencesKey("local_mounts")
+        val VIDEO_EFFECTS = stringPreferencesKey("video_effects")
         val LAN_SHARE_SETTINGS = stringPreferencesKey("lan_share_settings")
         val JELLYFIN_SERVERS = stringPreferencesKey("jellyfin_servers")
         val PLEX_ACCOUNTS = stringPreferencesKey("plex_accounts")
@@ -664,6 +665,10 @@ class SessionManager(private val context: Context) : PikoUserPreferences {
     override val localMountsFlow: Flow<String> = preference { it[PreferencesKeys.LOCAL_MOUNTS].orEmpty() }
     override suspend fun saveLocalMounts(serialized: String) {
         context.dataStore.edit { it[PreferencesKeys.LOCAL_MOUNTS] = serialized }
+    }
+    override val videoEffectsFlow: Flow<String> = preference { it[PreferencesKeys.VIDEO_EFFECTS].orEmpty() }
+    override suspend fun saveVideoEffects(serialized: String) {
+        context.dataStore.edit { it[PreferencesKeys.VIDEO_EFFECTS] = serialized }
     }
     override val jellyfinServersFlow: Flow<String> = preference { it[PreferencesKeys.JELLYFIN_SERVERS].orEmpty() }
     override suspend fun saveJellyfinServers(serialized: String) {

@@ -77,8 +77,11 @@ import coil3.compose.AsyncImage
 import dev.piko.PikoApplication
 import dev.piko.download.DownloadStatus
 import dev.piko.shared.media.player.PlayerScreenState
+import dev.piko.shared.media.player.VideoEffectsCodec
 import io.github.nihildigit.pikpak.FileStat
 import java.io.File
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 
 /**
  * Android 播放器。取流策略、续播与重连在共用的 [PlayerScreenState]，播放后端是 libmpv，
@@ -145,6 +148,23 @@ fun MediampVideoPlayerScreen(
             },
             defaultMaxHeight = { preferences.playbackMaxHeightFlow.first() },
         )
+    }
+    // 画面效果是本机偏好：先恢复上次的参数，之后拖动滑块时延迟落盘，避免每帧写一次 DataStore。
+    val storedVideoEffects by preferences.videoEffectsFlow.collectAsStateWithLifecycle(initialValue = "")
+    var videoEffectsRestored by remember(state) { mutableStateOf(false) }
+    LaunchedEffect(state, storedVideoEffects) {
+        if (videoEffectsRestored) return@LaunchedEffect
+        videoEffectsRestored = true
+        if (storedVideoEffects.isNotEmpty()) {
+            VideoEffectsCodec.decode(storedVideoEffects)?.let(state::updateVideoEffects)
+        }
+    }
+    LaunchedEffect(state, videoEffectsRestored) {
+        if (!videoEffectsRestored) return@LaunchedEffect
+        snapshotFlow { state.videoEffects }.collectLatest { effects ->
+            delay(500)
+            preferences.saveVideoEffects(VideoEffectsCodec.encode(effects))
+        }
     }
     val seekPreviewSupport = LocalPikoPlatform.current.seekPreviews
     val seekPreviewController = remember(seekPreviewSupport) {
@@ -548,6 +568,8 @@ fun MediampVideoPlayerScreen(
                 onVrModeChange = state::updateVrMode,
                 onVrPan = state::panVr,
                 onVrZoom = state::zoomVr,
+                videoEffects = state.videoEffects.takeIf { state.supportsVideoEffects },
+                onVideoEffectsChange = state::updateVideoEffects,
                 decodeMode = state.decodeMode.takeIf { state.decodeModeOptions.isNotEmpty() },
                 onDecodeModeChange = state::selectDecodeMode,
                 cropRegion = state.cropRegion,

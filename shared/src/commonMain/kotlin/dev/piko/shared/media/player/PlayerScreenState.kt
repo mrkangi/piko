@@ -73,6 +73,8 @@ class PlayerScreenState(
     initialStartMillis: Long? = null,
     /** 预览播放器交出的现成会话；非 null 时跳过首次准备与 open。 */
     initialAdopted: AdoptedPlayback? = null,
+    /** 本机记住的画面效果。默认关闭，不改变升级前的观感。 */
+    initialVideoEffects: VideoEffects = VideoEffects(),
     /**
      * 这个文件在本机的完整副本，没有返回 null。[hint] 是调用方已知的路径，可能已被删除。
      * 分段下载的片段不算完整副本，由平台自己排除。
@@ -112,6 +114,12 @@ class PlayerScreenState(
         private set
 
     val supportsVrMode: Boolean get() = backend.supportsVrMode
+
+    /** 调色、滤镜与美颜。后端不支持时恒为默认值，播放页不显示入口。 */
+    var videoEffects by mutableStateOf(initialVideoEffects.normalized())
+        private set
+
+    val supportsVideoEffects: Boolean get() = backend.supportsVideoEffects
 
     /** 退避重连或换源途中。期间不报错，否则每次重连都会闪一次失败卡片。 */
     var isRecovering by mutableStateOf(false)
@@ -280,6 +288,9 @@ class PlayerScreenState(
     private val positionKey: String get() = fileId.ifBlank { localPathHint.orEmpty() }
 
     init {
+        if (initialVideoEffects != VideoEffects()) {
+            backend.setVideoEffects(initialVideoEffects.normalized())
+        }
         scope.launch { backend.events.collect(::onBackendEvent) }
         scope.launch {
             snapshotFlow { backend.positionMillis }.collect { position ->
@@ -514,6 +525,17 @@ class PlayerScreenState(
         updateVrMode(vrMode.panned(deltaYawRadians, deltaPitchRadians))
 
     fun zoomVr(scale: Float) = updateVrMode(vrMode.zoomed(scale))
+
+    /** 应用画面效果。参数在状态持有者里统一限幅，UI 只负责把新值交过来。 */
+    fun updateVideoEffects(effects: VideoEffects) {
+        if (!supportsVideoEffects) return
+        val next = effects.normalized()
+        if (next == videoEffects) return
+        videoEffects = next
+        backend.setVideoEffects(next)
+    }
+
+    fun resetVideoEffects() = updateVideoEffects(VideoEffects())
 
     /** 只对当前文件生效，不动设置页的默认值。切档要重新打开文件，必有一瞬黑帧。 */
     fun selectDecodeMode(mode: VideoDecodeMode) {

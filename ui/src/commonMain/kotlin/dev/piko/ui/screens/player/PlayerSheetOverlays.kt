@@ -45,6 +45,7 @@ import dev.piko.shared.media.player.PlayerAspectRatio
 import dev.piko.shared.media.player.PlaylistEntry
 import dev.piko.shared.media.player.VideoCropRegion
 import dev.piko.shared.media.player.VideoDecodeMode
+import dev.piko.shared.media.player.VideoEffects
 import dev.piko.shared.media.player.VrModeState
 import dev.piko.ui.components.SheetAction
 import dev.piko.ui.i18n.stringResource
@@ -72,6 +73,7 @@ internal fun PlayerSheetsOverlay(
     currentQuality: String?,
     aspectRatio: PlayerAspectRatio?,
     vrMode: VrModeState?,
+    videoEffects: VideoEffects?,
     decodeMode: VideoDecodeMode?,
     seekStepSeconds: Int,
     longPressSpeed: Float,
@@ -86,6 +88,7 @@ internal fun PlayerSheetsOverlay(
     onQualityChange: (String) -> Unit,
     onAspectRatioChange: (PlayerAspectRatio) -> Unit,
     onVrModeChange: (VrModeState) -> Unit,
+    onVideoEffectsChange: (VideoEffects) -> Unit,
     onDecodeModeChange: ((VideoDecodeMode) -> Unit)?,
     onBeginCropEdit: () -> Unit,
     onSeekStepChange: ((Int) -> Unit)?,
@@ -136,6 +139,7 @@ internal fun PlayerSheetsOverlay(
                 aspectRatio = aspectRatio,
                 vrMode = vrMode,
                 onVrModeChange = onVrModeChange,
+                onPictureClick = videoEffects?.let { { onOpenSheet(PlayerSheet.Picture) } },
                 onAspectRatioChange = { mode ->
                     if (mode == PlayerAspectRatio.RegionCrop) onBeginCropEdit()
                     else onAspectRatioChange(mode)
@@ -150,6 +154,12 @@ internal fun PlayerSheetsOverlay(
                 longPressSpeed = longPressSpeed,
                 onLongPressSpeedChange = onLongPressSpeedChange,
             )
+            PlayerSheet.Picture -> videoEffects?.let { effects ->
+                PicturePanel(
+                    effects = effects,
+                    onChange = onVideoEffectsChange,
+                )
+            }
             PlayerSheet.Tracks -> TracksPanel(
                 audioTracks = audioTracks,
                 selectedAudioTrackId = selectedAudioTrackId,

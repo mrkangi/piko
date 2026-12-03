@@ -10,9 +10,13 @@ import dev.piko.desktop.isLinux
 import dev.piko.desktop.isMacOs
 import dev.piko.shared.log.PikoLog
 import dev.piko.shared.PikoHome
+import dev.piko.shared.media.player.BeautyQuality
+import dev.piko.shared.media.player.EffectsApplyQueue
+import dev.piko.shared.media.player.EffectsApplyRequest
 import dev.piko.shared.media.player.ExternalSubtitle
 import dev.piko.shared.media.player.MPV_SUBTITLE_LANGUAGES
 import dev.piko.shared.media.player.MediaTrack
+import dev.piko.shared.media.player.MpvEffectsShaderSession
 import dev.piko.shared.media.player.MpvTrackSnapshot
 import dev.piko.shared.media.player.MpvVrShaderSession
 import dev.piko.shared.media.player.PlaybackBackend
@@ -21,6 +25,7 @@ import dev.piko.shared.media.player.PlaybackBuffering
 import dev.piko.shared.media.player.PlaybackTarget
 import dev.piko.shared.media.player.PlayerAspectRatio
 import dev.piko.shared.media.player.VideoCropRegion
+import dev.piko.shared.media.player.VideoEffects
 import dev.piko.shared.media.player.VrModeState
 import kotlin.math.ln
 import dev.piko.shared.media.player.mpvSubtitleAddCommands
@@ -53,6 +58,10 @@ import org.openani.mediamp.mpv.JvmMpvMediampPlayer
 import org.openani.mediamp.mpv.MPVHandle
 import org.openani.mediamp.source.UriMediaData
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.math.ceil
 
 /**
@@ -86,6 +95,35 @@ internal class MediampPlaybackBackend(
     private var currentVrMode by mutableStateOf(VrModeState())
     override val vrMode: VrModeState get() = currentVrMode
     private var vrShaderLoaded = false
+    private var vrPath: String? = null
+
+    private val effectShaderSession: MpvEffectsShaderSession? =
+        if (preview || mpv == null) null else MpvEffectsShaderSession(PikoHome.root.resolve("cache/mpv").toFile())
+    override val supportsVideoEffects: Boolean get() = !preview && mpv != null
+    private var currentVideoEffects by mutableStateOf(VideoEffects())
+    override val videoEffects: VideoEffects get() = currentVideoEffects
+
+    // 效果的 mpv 命令与文件写入放在单线程上，避免拖滑块时堵住 Compose 主线程。
+    private val effectCalls = ThreadPoolExecutor(
+        0,
+        1,
+        EFFECT_CALL_IDLE_SECONDS,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+    ) { task -> Thread(task, "mpv-effects").apply { isDaemon = true } }
+    private val effectsApplyQueue = EffectsApplyQueue(
+        execute = { task -> effectCalls.execute(task) },
+        stopped = { closing },
+        apply = ::applyEffectsRequest,
+    )
+    private var fxShaderLoaded = false
+    private var fxPath: String? = null
+    private var fxPassInitialized = false
+    private var fxBeautyLoaded = false
+    private var fxQuality: BeautyQuality? = null
+    private var fxPassSize: Pair<Int, Int>? = null
+    @Volatile private var hdrVideo = false
+    private val shaderChainLock = Any()
 
     // 预览播放器按实测码率调整解复用缓存，见 PlaybackBuffering
     @Volatile private var mediaBytesPerSecond: Long? = null
@@ -148,6 +186,8 @@ internal class MediampPlaybackBackend(
         awaitingReady = false
         manualSeeking = false
         vrShaderSession?.clear()
+        effectShaderSession?.clear()
+        effectCalls.shutdown()
     }
 
     // 正常播放时在 scope 的调度器（Compose 主线程）上读写，关闭时由后台清理回调复位。
@@ -211,6 +251,14 @@ internal class MediampPlaybackBackend(
                 if (currentAspectRatio == PlayerAspectRatio.RegionCrop) {
                     currentCropRegion?.let(::applyMpvCropRegion)
                 }
+                if (!preview) {
+                    val gamma = runCatching { mpv?.getPropertyString("video-params/gamma") }.getOrNull()
+                    val hdr = gamma == "pq" || gamma == "hlg"
+                    if (hdr != hdrVideo) {
+                        hdrVideo = hdr
+                        effectsApplyQueue.submit(currentVideoEffects, refreshOutput = true)
+                    }
+                }
             }
         }
         scope.launch {
@@ -221,6 +269,7 @@ internal class MediampPlaybackBackend(
                 if (awaitingReady && state.isMediaLoaded && !state.isLoadingOrBuffering) {
                     awaitingReady = false
                     attachPendingSubtitles()
+                    effectsApplyQueue.submit(currentVideoEffects, refreshOutput = true)
                     // 显卡出事的反馈要靠它判断当时是不是硬解。预览每翻一段开一次，不记
                     if (!preview) mpv?.let { PikoLog.i("Player", "解码：${it.getPropertyString("hwdec-current").orEmpty().ifEmpty { "no" }}") }
                     _events.emit(PlaybackBackendEvent.Ready)
@@ -515,17 +564,139 @@ internal class MediampPlaybackBackend(
                 handle.setPropertyString("panscan", "0.0")
                 resetMpvCropZoom()
             }
-            handle.command("no-osd", "change-list", "glsl-shaders", "set", path)
+            setVrPath(handle, path)
             vrShaderLoaded = true
         } else {
             if (vrShaderLoaded) {
-                handle.command("no-osd", "change-list", "glsl-shaders", "clr", "")
+                setVrPath(handle, null)
                 vrShaderLoaded = false
             }
             session.clear()
             // 让 MediaMP 按当前所选重新下发 keepaspect、panscan 与框选缩放
             setAspectRatio(currentAspectRatio ?: PlayerAspectRatio.Fit)
         }
+    }
+
+    override fun setVideoEffects(effects: VideoEffects) {
+        if (closing || !supportsVideoEffects) return
+        val next = effects.normalized()
+        if (next == currentVideoEffects) return
+        currentVideoEffects = next
+        effectsApplyQueue.submit(next)
+    }
+
+    /** 只在 effectCalls 线程上调用。 */
+    private fun applyEffectsRequest(request: EffectsApplyRequest) {
+        if (closing) return
+        val handle = mpv ?: return
+        val base = request.effects.effective()
+        if (request.refreshOutput) {
+            val gamma = runCatching { handle.getPropertyString("video-params/gamma") }.getOrNull()
+            hdrVideo = gamma == "pq" || gamma == "hlg"
+        }
+        val effects = if (hdrVideo) {
+            base.copy(beauty = base.beauty.copy(enabled = false, smooth = 0f, whiten = 0f, rosy = 0f))
+        } else {
+            base
+        }
+        applyEqualizer(handle, effects)
+        handle.setPropertyString("deband", if (effects.deband) "yes" else "no")
+        val session = effectShaderSession
+        if (!effects.needsShader || session?.isAvailable != true) {
+            removeFxShader(handle)
+            return
+        }
+        val pass = refreshFxPassSize(handle, effects)
+        val path = session.write(effects, pass?.first, pass?.second, uniformParams = false) ?: return
+        fxShaderLoaded = true
+        fxBeautyLoaded = effects.beauty.active
+        fxQuality = effects.beauty.quality
+        fxPassInitialized = true
+        setFxPath(handle, path)
+        PikoLog.d(
+            "Player",
+            "画面效果：纹理，pass=" + (pass?.let { "${it.first}x${it.second}" } ?: "source") +
+                "，美颜=${effects.beauty.active}",
+        )
+    }
+
+    private fun applyEqualizer(handle: MPVHandle, effects: VideoEffects) {
+        handle.setPropertyString("brightness", (effects.brightness * 100.0).toString())
+        handle.setPropertyString("contrast", (effects.contrast * 100.0).toString())
+        handle.setPropertyString("saturation", (effects.saturation * 100.0).toString())
+        handle.setPropertyString("gamma", (effects.gamma * 100.0).toString())
+        handle.setPropertyString("hue", (effects.hue * 100.0).toString())
+    }
+
+    private fun refreshFxPassSize(handle: MPVHandle, effects: VideoEffects): Pair<Int, Int>? {
+        val osdWidth = handle.getPropertyString("osd-width")?.toIntOrNull() ?: 0
+        val osdHeight = handle.getPropertyString("osd-height")?.toIntOrNull() ?: 0
+        if (osdWidth <= 0 || osdHeight <= 0) {
+            fxPassSize = null
+            return null
+        }
+        val sourceWidth = handle.getPropertyString("video-params/w")?.toIntOrNull() ?: 0
+        val sourceHeight = handle.getPropertyString("video-params/h")?.toIntOrNull() ?: 0
+        val rotate = handle.getPropertyString("video-params/rotate")?.toIntOrNull() ?: 0
+        if (rotate % 180 != 0) {
+            fxPassSize = null
+            return null
+        }
+        val scale = when {
+            !effects.beauty.active -> 1.25f
+            effects.beauty.quality == BeautyQuality.PowerSaver -> 0.75f
+            effects.beauty.quality == BeautyQuality.High -> 1.25f
+            effects.beauty.quality == BeautyQuality.Auto && sourceHeight > 1440 -> 0.75f
+            else -> 1.0f
+        }
+        val vr = if (currentVrMode.enabled) vrPassSize(handle) else null
+        val maxWidth = vr?.first?.takeIf { it > 0 } ?: sourceWidth
+        val maxHeight = vr?.second?.takeIf { it > 0 } ?: sourceHeight
+        val width = ceil(osdWidth * scale).toInt().let { if (maxWidth > 0) minOf(it, maxWidth) else it }
+        val height = ceil(osdHeight * scale).toInt().let { if (maxHeight > 0) minOf(it, maxHeight) else it }
+        fxPassSize = width to height
+        return fxPassSize
+    }
+
+    private fun setVrPath(handle: MPVHandle, next: String?) {
+        synchronized(shaderChainLock) {
+            if (vrPath == next) return
+            vrPath = next
+            setShaderList(handle, listOfNotNull(next, fxPath))
+        }
+    }
+
+    private fun setFxPath(handle: MPVHandle, next: String?) {
+        synchronized(shaderChainLock) {
+            if (fxPath == next) return
+            fxPath = next
+            setShaderList(handle, listOfNotNull(vrPath, next))
+        }
+    }
+
+    /**
+     * 路径不含逗号时用 `set` 原子替换，避免 VR 拖动时闪一帧；含逗号才退回 `clr` + `append`。
+     */
+    private fun setShaderList(handle: MPVHandle, paths: List<String>) {
+        if (paths.isEmpty()) {
+            handle.command("no-osd", "change-list", "glsl-shaders", "clr", "")
+            return
+        }
+        if (paths.any { ',' in it }) {
+            handle.command("no-osd", "change-list", "glsl-shaders", "clr", "")
+            paths.forEach { handle.command("no-osd", "change-list", "glsl-shaders", "append", it) }
+        } else {
+            handle.command("no-osd", "change-list", "glsl-shaders", "set", paths.joinToString(","))
+        }
+    }
+
+    private fun removeFxShader(handle: MPVHandle) {
+        if (!fxShaderLoaded && fxPath == null) return
+        setFxPath(handle, null)
+        fxShaderLoaded = false
+        fxBeautyLoaded = false
+        fxQuality = null
+        fxPassInitialized = false
     }
 
     /**
@@ -606,6 +777,7 @@ private const val MIB = 1024 * 1024
 private const val PREVIEW_CACHE_SECONDS = 8
 private const val PREVIEW_PROBE_BYTES = 1024 * 1024
 private const val PREVIEW_ANALYZE_SECONDS = 1
+private const val EFFECT_CALL_IDLE_SECONDS = 5L
 
 /** VR 着色器按屏幕的 1.25 倍渲染再缩回：略有超采样，像素量仍远小于 8K 源。 */
 private const val VR_PASS_SCALE = 1.25f

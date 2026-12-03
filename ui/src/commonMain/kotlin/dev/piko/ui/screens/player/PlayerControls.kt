@@ -74,6 +74,7 @@ import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Subtitles
@@ -612,6 +613,10 @@ internal fun PlayerBottomBar(
     vrMode: VrModeState? = null,
     /** 底栏一键开关 VR。 */
     onVrToggle: (() -> Unit)? = null,
+    /** 打开「画面」面板；后端不支持时为 null。 */
+    onPictureClick: (() -> Unit)? = null,
+    /** 「画面」面板里是否有生效的效果，用于按钮高亮。 */
+    videoEffectsEnabled: Boolean = false,
     /** 窄屏底栏的「更多」，见 [PlayerMoreMenu]。 */
     isMoreMenuOpen: Boolean = false,
     onMoreMenuOpenChange: (Boolean) -> Unit = {},
@@ -745,7 +750,7 @@ internal fun PlayerBottomBar(
                 // 倍速、选集、VR、旋转、全屏同时排一行会把时间挤到换行
                 if (qualityOptions.isNotEmpty() || playbackSpeed != null || showEpisodes ||
                     (vrMode != null && onVrToggle != null) || volume != null ||
-                    onTracksClick != null || onStatsClick != null
+                    onTracksClick != null || onStatsClick != null || onPictureClick != null
                 ) {
                     Box {
                         PlayerIconButton(
@@ -769,6 +774,8 @@ internal fun PlayerBottomBar(
                             onEpisodesClick = onEpisodesClick,
                             vrMode = vrMode,
                             onVrToggle = onVrToggle,
+                            onPictureClick = onPictureClick,
+                            videoEffectsEnabled = videoEffectsEnabled,
                             volume = volume,
                             onToggleMute = onToggleMute,
                             onTracksClick = onTracksClick,
@@ -827,6 +834,14 @@ internal fun PlayerBottomBar(
                         active = vrMode.enabled,
                     )
                 }
+                if (onPictureClick != null) {
+                    PlayerIconButton(
+                        icon = Icons.Outlined.Palette,
+                        label = tr("画面调整", "Picture effects", "画質調整", "화면 조정", "畫面調整"),
+                        onClick = onPictureClick,
+                        active = videoEffectsEnabled,
+                    )
+                }
             }
             // 一次转 90 度，与 R 键相同。原先在播放设置里列四个角度，要转画面得先开面板，
             // 桌面上转了窗口还跟着对调，这一步该是顺手就点的
@@ -880,6 +895,8 @@ private fun PlayerMoreMenu(
     onEpisodesClick: () -> Unit,
     vrMode: VrModeState?,
     onVrToggle: (() -> Unit)?,
+    onPictureClick: (() -> Unit)?,
+    videoEffectsEnabled: Boolean,
     volume: Float?,
     onToggleMute: () -> Unit,
     onTracksClick: (() -> Unit)? = null,
@@ -1019,6 +1036,16 @@ private fun PlayerMoreMenu(
                             },
                             checked = vrMode.enabled,
                             onClick = onVrToggle,
+                        ),
+                    )
+                }
+                if (onPictureClick != null) {
+                    add(
+                        PlayerMoreAction(
+                            icon = Icons.Outlined.Palette,
+                            label = tr("画面调整", "Picture effects", "画質調整", "화면 조정", "畫面調整"),
+                            checked = videoEffectsEnabled,
+                            onClick = onPictureClick,
                         ),
                     )
                 }

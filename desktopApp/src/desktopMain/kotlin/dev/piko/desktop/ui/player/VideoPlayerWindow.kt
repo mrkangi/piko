@@ -73,12 +73,14 @@ import io.github.nihildigit.pikpak.FileStat
 import androidx.compose.ui.awt.ComposeWindow
 import dev.piko.shared.log.PikoLog
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
 import androidx.compose.runtime.snapshotFlow
+import dev.piko.shared.media.player.VideoEffectsCodec
 import kotlinx.coroutines.runBlocking
 import java.awt.KeyboardFocusManager
 import java.awt.Point
@@ -306,6 +308,23 @@ private fun VideoPlayerContent(
             defaultMaxHeight = { services.preferences.playbackMaxHeightFlow.first() },
         )
     }
+    // 画面效果是本机偏好：先恢复上次的参数，之后拖动滑块时延迟落盘。
+    val storedVideoEffects by services.preferences.videoEffectsFlow.collectAsState(initial = "")
+    var videoEffectsRestored by remember(request) { mutableStateOf(false) }
+    LaunchedEffect(state, storedVideoEffects) {
+        if (videoEffectsRestored) return@LaunchedEffect
+        videoEffectsRestored = true
+        if (storedVideoEffects.isNotEmpty()) {
+            VideoEffectsCodec.decode(storedVideoEffects)?.let(state::updateVideoEffects)
+        }
+    }
+    LaunchedEffect(state, videoEffectsRestored) {
+        if (!videoEffectsRestored) return@LaunchedEffect
+        snapshotFlow { state.videoEffects }.collectLatest { effects ->
+            delay(500)
+            services.preferences.saveVideoEffects(VideoEffectsCodec.encode(effects))
+        }
+    }
     val volume = remember(backend) { backend.volume?.let { BackendVolume(backend) } }
     val isSpoilerBlurEnabled by services.preferences.spoilerBlurFlow.collectAsState(initial = true)
     val seekStepSeconds by services.preferences.playerSeekStepSecondsFlow
@@ -398,6 +417,8 @@ private fun VideoPlayerContent(
                 onVrModeChange = state::updateVrMode,
                 onVrPan = state::panVr,
                 onVrZoom = state::zoomVr,
+                videoEffects = state.videoEffects.takeIf { state.supportsVideoEffects },
+                onVideoEffectsChange = state::updateVideoEffects,
                 cropRegion = state.cropRegion,
                 videoAspect = state.videoAspect,
                 qualityOptions = state.qualityOptions,

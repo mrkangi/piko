@@ -64,6 +64,7 @@ import dev.piko.shared.media.player.PlayerAspectRatio
 import dev.piko.shared.media.player.PlaylistEntry
 import dev.piko.shared.media.player.VideoCropRegion
 import dev.piko.shared.media.player.VideoDecodeMode
+import dev.piko.shared.media.player.VideoEffects
 import dev.piko.shared.media.player.VrModeState
 import dev.piko.ui.components.CompactMediaLoadingIndicator
 import dev.piko.ui.components.LocalPointerSource
@@ -99,6 +100,8 @@ fun MobilePlayerControls(
     aspectRatio: PlayerAspectRatio?,
     vrMode: VrModeState? = null,
     onVrModeChange: (VrModeState) -> Unit = {},
+    videoEffects: VideoEffects? = null,
+    onVideoEffectsChange: (VideoEffects) -> Unit = {},
     /** 拖动画面转视角的增量；由状态持有者同步累加，见 PlayerScreenState.panVr。 */
     onVrPan: (deltaYawRadians: Float, deltaPitchRadians: Float) -> Unit = { _, _ -> },
     /** 视野缩放倍数，大于 1 是拉近。 */
@@ -467,7 +470,7 @@ fun MobilePlayerControls(
                         }.takeIf {
                             hasTracksEntry || fileActions.isNotEmpty() || playbackSpeed != null ||
                                 qualityOptions.isNotEmpty() || aspectRatio != null || onSeekStepChange != null ||
-                                vrMode != null
+                                vrMode != null || videoEffects != null
                         },
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -541,6 +544,13 @@ fun MobilePlayerControls(
                         },
                         onEpisodesClick = { ui.openSheet = PlayerSheet.Episodes },
                         vrMode = vr,
+                        videoEffectsEnabled = videoEffects?.enabled == true,
+                        onPictureClick = videoEffects?.let {
+                            {
+                                ui.interacted()
+                                ui.openSheet = PlayerSheet.Picture
+                            }
+                        },
                         onVrToggle = vr?.let { current ->
                             {
                                 ui.interacted()
@@ -711,6 +721,7 @@ fun MobilePlayerControls(
                 // VR 的透视投影按窗口铺满，画面比例与框选填充此时都没有意义，整节先藏起来
                 aspectRatio = if (vrEnabled) null else aspectRatio,
                 vrMode = vrMode,
+                videoEffects = videoEffects,
                 decodeMode = decodeMode,
                 onDecodeModeChange = onDecodeModeChange,
                 seekStepSeconds = seekStepSeconds,
@@ -726,6 +737,7 @@ fun MobilePlayerControls(
                 onQualityChange = onQualityChange,
                 onAspectRatioChange = onAspectRatioChange,
                 onVrModeChange = onVrModeChange,
+                onVideoEffectsChange = onVideoEffectsChange,
                 onBeginCropEdit = { ui.beginCropEdit(aspectRatio, onAspectRatioChange) },
                 onSeekStepChange = onSeekStepChange,
                 onLongPressSpeedChange = onLongPressSpeedChange,

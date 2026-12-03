@@ -99,6 +99,12 @@ class DesktopPikoPreferences(
         settings.set("drive.localMounts", serialized)
         localMounts.value = serialized
     }
+    private val videoEffects = MutableStateFlow(settings.get("player.videoEffects"))
+    override val videoEffectsFlow: Flow<String> = videoEffects.asStateFlow()
+    override suspend fun saveVideoEffects(serialized: String) {
+        settings.set("player.videoEffects", serialized)
+        videoEffects.value = serialized
+    }
     private val jellyfinServers = MutableStateFlow(settings.get("jellyfin.servers"))
     override val jellyfinServersFlow: Flow<String> = jellyfinServers.asStateFlow()
     override suspend fun saveJellyfinServers(serialized: String) {

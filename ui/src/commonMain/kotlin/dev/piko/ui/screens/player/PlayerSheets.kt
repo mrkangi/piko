@@ -59,6 +59,7 @@ import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -90,7 +91,12 @@ import androidx.compose.ui.unit.dp
 import dev.piko.shared.media.ORIGINAL_QUALITY
 import dev.piko.shared.media.player.MediaTrack
 import dev.piko.shared.media.player.PlayerAspectRatio
+import dev.piko.shared.media.player.BeautyPreset
+import dev.piko.shared.media.player.BeautyQuality
+import dev.piko.shared.media.player.BeautyState
+import dev.piko.shared.media.player.GradePreset
 import dev.piko.shared.media.player.VideoDecodeMode
+import dev.piko.shared.media.player.VideoEffects
 import dev.piko.shared.media.player.PlaylistEntry
 import dev.piko.shared.media.player.VrEye
 import dev.piko.shared.media.player.VrModeState
@@ -114,7 +120,7 @@ import dev.piko.shared.media.player.PlaybackStatsSection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import kotlin.math.roundToInt
 
-internal enum class PlayerSheet { Episodes, Settings, Tracks, DriveSubtitles, Stats }
+internal enum class PlayerSheet { Episodes, Settings, Picture, Tracks, DriveSubtitles, Stats }
 
 /**
  * 播放器的面板容器：横屏是贴右侧的浮动 side sheet，竖屏是 bottom sheet。
@@ -164,6 +170,7 @@ private val PlayerSheet.title: String
     get() = when (this) {
         PlayerSheet.Episodes -> tr("选集", "Playlist", "再生リスト", "재생 목록", "選集")
         PlayerSheet.Settings -> tr("播放设置", "Playback settings", "再生設定", "재생 설정", "播放設定")
+        PlayerSheet.Picture -> tr("画面", "Picture", "画質", "화면", "畫面")
         PlayerSheet.Tracks -> tr("音轨与字幕", "Audio and subtitles", "音声と字幕", "오디오 및 자막", "音軌與字幕")
         PlayerSheet.DriveSubtitles -> tr("从网盘选择字幕", "Choose subtitles from drive", "ドライブから字幕を選択", "드라이브에서 자막 선택", "從雲端硬碟選擇字幕")
         PlayerSheet.Stats -> tr("详细信息", "Details", "詳細情報", "세부 정보", "詳細資訊")
@@ -698,6 +705,8 @@ internal fun PlayerSettingsPanel(
     /** VR 视角；后端不支持时为 null，整节隐藏。 */
     vrMode: VrModeState? = null,
     onVrModeChange: (VrModeState) -> Unit = {},
+    /** 打开独立的「画面」面板；后端不支持时为 null。 */
+    onPictureClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     /** 当前文件的解码方式；后端不支持在播放中切换时为 null，整节隐藏。 */
     decodeMode: VideoDecodeMode? = null,
@@ -773,6 +782,13 @@ internal fun PlayerSettingsPanel(
                     optionLabel = { it.label },
                     onSelect = onAspectRatioChange,
                 )
+            }
+        }
+        if (onPictureClick != null) {
+            SettingsSection(tr("画面", "Picture", "画質", "화면", "畫面")) {
+                FilledTonalButton(onClick = onPictureClick) {
+                    Text(tr("调色、滤镜与美颜", "Color, filters and beauty", "色調整・フィルター・美顔", "색 보정·필터·뷰티", "調色、濾鏡與美顏"))
+                }
             }
         }
         if (vrMode != null) {
@@ -995,6 +1011,343 @@ private fun TrackRow(label: String, selected: Boolean, onClick: () -> Unit) {
 // 原画的选项值是共用层的常量 ORIGINAL_QUALITY（英文），只在显示时换成中文
 internal val String.qualityLabel: String
     get() = if (this == ORIGINAL_QUALITY) tr("原画", "Original", "オリジナル", "원본", "原畫") else this
+
+/**
+ * 「画面」面板：总开关、滤镜预设、基础/风格滑块与美颜。
+ *
+ * 所有改动即时下发到 mpv；预设只是把一组参数一次性展开，拖动任一滑块后切到「自定义」。
+ */
+@Composable
+internal fun PicturePanel(
+    effects: VideoEffects,
+    onChange: (VideoEffects) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var showAdvanced by remember { mutableStateOf(false) }
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp),
+    ) {
+        SettingsSection(
+            tr("画面效果", "Picture effects", "画質効果", "화면 효과", "畫面效果"),
+            trailing = if (effects.enabled) effects.preset.label else tr("关闭", "Off", "オフ", "끔", "關閉"),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ToggleButton(
+                    checked = effects.enabled,
+                    onCheckedChange = { enabled -> onChange(effects.copy(enabled = enabled)) },
+                ) {
+                    Text(if (effects.enabled) tr("开启", "On", "オン", "켬", "開啟") else tr("关闭", "Off", "オフ", "끔", "關閉"))
+                }
+                Text(
+                    text = tr(
+                        "只影响本机播放，不参与设置同步",
+                        "Applies to this device only",
+                        "この端末の再生にのみ適用",
+                        "이 기기 재생에만 적용",
+                        "僅影響本機播放",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        SettingsSection(tr("滤镜预设", "Presets", "プリセット", "프리셋", "濾鏡預設")) {
+            ChoiceGroup(
+                options = GradePreset.entries,
+                isSelected = { it == effects.preset },
+                optionLabel = { it.label },
+                onSelect = { onChange(effects.withPreset(it)) },
+            )
+        }
+
+        SettingsSection(tr("基础调整", "Basic", "基本調整", "기본 조정", "基礎調整")) {
+            PictureSlider(
+                label = tr("亮度", "Brightness", "明るさ", "밝기", "亮度"),
+                value = effects.brightness,
+                range = -1f..1f,
+                valueText = signedPercent(effects.brightness),
+            ) { onChange(effects.custom().copy(brightness = it)) }
+            PictureSlider(
+                label = tr("对比度", "Contrast", "コントラスト", "대비", "對比度"),
+                value = effects.contrast,
+                range = -1f..1f,
+                valueText = signedPercent(effects.contrast),
+            ) { onChange(effects.custom().copy(contrast = it)) }
+            PictureSlider(
+                label = tr("饱和度", "Saturation", "彩度", "채도", "飽和度"),
+                value = effects.saturation,
+                range = -1f..1f,
+                valueText = signedPercent(effects.saturation),
+            ) { onChange(effects.custom().copy(saturation = it)) }
+            PictureSlider(
+                label = tr("伽马", "Gamma", "ガンマ", "감마", "伽馬"),
+                value = effects.gamma,
+                range = -1f..1f,
+                valueText = signedPercent(effects.gamma),
+            ) { onChange(effects.custom().copy(gamma = it)) }
+            PictureSlider(
+                label = tr("色相", "Hue", "色相", "색조", "色相"),
+                value = effects.hue,
+                range = -1f..1f,
+                valueText = signedPercent(effects.hue),
+            ) { onChange(effects.custom().copy(hue = it)) }
+        }
+
+        SettingsSection(
+            tr("风格", "Style", "スタイル", "스타일", "風格"),
+        ) {
+            ToggleButton(checked = showAdvanced, onCheckedChange = { showAdvanced = it }) {
+                Text(if (showAdvanced) tr("收起", "Collapse", "折りたたむ", "접기", "收合") else tr("展开", "Expand", "展開", "펼치기", "展開"))
+            }
+            if (showAdvanced) {
+                Spacer(Modifier.height(8.dp))
+                PictureSlider(
+                    label = tr("色温", "Temperature", "色温度", "색온도", "色溫"),
+                    value = effects.temperature,
+                    range = -1f..1f,
+                    valueText = signedPercent(effects.temperature),
+                ) { onChange(effects.custom().copy(temperature = it)) }
+                PictureSlider(
+                    label = tr("色调", "Tint", "色合い", "색조", "色調"),
+                    value = effects.tint,
+                    range = -1f..1f,
+                    valueText = signedPercent(effects.tint),
+                ) { onChange(effects.custom().copy(tint = it)) }
+                PictureSlider(
+                    label = tr("自然饱和度", "Vibrance", "自然な彩度", "자연 채도", "自然飽和度"),
+                    value = effects.vibrance,
+                    range = -1f..1f,
+                    valueText = signedPercent(effects.vibrance),
+                ) { onChange(effects.custom().copy(vibrance = it)) }
+                PictureSlider(
+                    label = tr("阴影提亮", "Lift", "シャドウリフト", "섀도 리프트", "陰影提亮"),
+                    value = effects.lift,
+                    range = -1f..1f,
+                    valueText = signedPercent(effects.lift),
+                ) { onChange(effects.custom().copy(lift = it)) }
+                PictureSlider(
+                    label = tr("高光增益", "Gain", "ハイライトゲイン", "하이라이트 게인", "高光增益"),
+                    value = effects.gain,
+                    range = -1f..1f,
+                    valueText = signedPercent(effects.gain),
+                ) { onChange(effects.custom().copy(gain = it)) }
+                PictureSlider(
+                    label = tr("暗角", "Vignette", "周辺減光", "비네트", "暗角"),
+                    value = effects.vignette,
+                    range = 0f..1f,
+                    valueText = percent(effects.vignette),
+                ) { onChange(effects.custom().copy(vignette = it)) }
+                PictureSlider(
+                    label = tr("颗粒", "Grain", "粒子", "그레인", "顆粒"),
+                    value = effects.grain,
+                    range = 0f..1f,
+                    valueText = percent(effects.grain),
+                ) { onChange(effects.custom().copy(grain = it)) }
+                PictureSlider(
+                    label = tr("锐化", "Sharpen", "シャープ", "선명도", "銳化"),
+                    value = effects.sharpen,
+                    range = 0f..1f,
+                    valueText = percent(effects.sharpen),
+                ) { onChange(effects.custom().copy(sharpen = it)) }
+            }
+        }
+
+        SettingsSection(
+            tr("美颜", "Beauty", "美顔", "뷰티", "美顏"),
+            trailing = if (effects.beauty.enabled) tr("开启", "On", "オン", "켬", "開啟") else null,
+        ) {
+            ToggleButton(
+                checked = effects.beauty.enabled,
+                onCheckedChange = { enabled ->
+                    onChange(effects.withBeauty(effects.beauty.copy(enabled = enabled)))
+                },
+            ) {
+                Text(
+                    if (effects.beauty.enabled) {
+                        tr("关闭美颜", "Turn off", "オフにする", "끄기", "關閉美顏")
+                    } else {
+                        tr("开启美颜", "Turn on", "オンにする", "켜기", "開啟美顏")
+                    },
+                )
+            }
+            if (effects.beauty.enabled) {
+                Spacer(Modifier.height(8.dp))
+                ChoiceGroup(
+                    options = BeautyPreset.entries,
+                    isSelected = { preset ->
+                        abs(effects.beauty.smooth - preset.smooth) < 0.02f &&
+                            abs(effects.beauty.whiten - preset.whiten) < 0.02f &&
+                            abs(effects.beauty.rosy - preset.rosy) < 0.02f
+                    },
+                    optionLabel = { it.label },
+                    onSelect = { preset ->
+                        onChange(
+                            effects.withBeauty(
+                                effects.beauty.copy(
+                                    enabled = true,
+                                    smooth = preset.smooth,
+                                    whiten = preset.whiten,
+                                    rosy = preset.rosy,
+                                ),
+                            ),
+                        )
+                    },
+                )
+                PictureSlider(
+                    label = tr("磨皮", "Smooth skin", "肌補正", "피부 보정", "磨皮"),
+                    value = effects.beauty.smooth,
+                    range = 0f..1f,
+                    valueText = percent(effects.beauty.smooth),
+                ) { onChange(effects.withBeauty(effects.beauty.copy(smooth = it))) }
+                PictureSlider(
+                    label = tr("美白", "Whiten", "美白", "미백", "美白"),
+                    value = effects.beauty.whiten,
+                    range = 0f..1f,
+                    valueText = percent(effects.beauty.whiten),
+                ) { onChange(effects.withBeauty(effects.beauty.copy(whiten = it))) }
+                PictureSlider(
+                    label = tr("红润", "Rosy", "血色", "홍조", "紅潤"),
+                    value = effects.beauty.rosy,
+                    range = 0f..1f,
+                    valueText = percent(effects.beauty.rosy),
+                ) { onChange(effects.withBeauty(effects.beauty.copy(rosy = it))) }
+                Spacer(Modifier.height(8.dp))
+                ChoiceGroup(
+                    options = BeautyQuality.entries,
+                    isSelected = { it == effects.beauty.quality },
+                    optionLabel = { it.label },
+                    onSelect = { onChange(effects.withBeauty(effects.beauty.copy(quality = it))) },
+                )
+                Text(
+                    text = tr(
+                        "HDR 片源会自动停用美颜；4K 建议用省电档",
+                        "Beauty is disabled for HDR; use Power saver for 4K",
+                        "HDR では美顔を自動停止します。4K は省電力推奨",
+                        "HDR 영상에서는 뷰티가 자동으로 꺼집니다. 4K는 절전 권장",
+                        "HDR 片源會自動停用美顏；4K 建議用省電檔",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        SettingsSection(tr("其他", "Other", "その他", "기타", "其他")) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ToggleButton(
+                    checked = effects.deband,
+                    onCheckedChange = { onChange(effects.copy(enabled = true, deband = it)) },
+                ) {
+                    Text(tr("去色带", "Deband", "バンディング除去", "밴딩 제거", "去色帶"))
+                }
+                Text(
+                    text = tr(
+                        "减少渐变区域的色带",
+                        "Reduce banding in gradients",
+                        "グラデーションの縞を軽減",
+                        "그라데이션 띠 줄이기",
+                        "減少漸層色帶",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            FilledTonalButton(onClick = { onChange(VideoEffects()) }) {
+                Text(tr("重置全部", "Reset all", "すべてリセット", "모두 초기화", "全部重設"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PictureSlider(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    valueText: String,
+    onValueChange: (Float) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = valueText,
+                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = range,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+private fun VideoEffects.withBeauty(beauty: BeautyState): VideoEffects =
+    copy(
+        enabled = beauty.enabled || preset != GradePreset.Original,
+        preset = if (preset == GradePreset.Original && beauty.enabled) GradePreset.Custom else preset,
+        beauty = beauty,
+    )
+
+private fun signedPercent(value: Float): String {
+    val rounded = (value * 100f).roundToInt()
+    return when {
+        rounded > 0 -> "+$rounded"
+        else -> "$rounded"
+    }
+}
+
+private fun percent(value: Float): String = "${(value * 100f).roundToInt()}%"
+
+internal val GradePreset.label: String
+    get() = when (this) {
+        GradePreset.Original -> tr("原片", "Original", "オリジナル", "원본", "原片")
+        GradePreset.Natural -> tr("自然", "Natural", "ナチュラル", "자연", "自然")
+        GradePreset.Vivid -> tr("鲜活", "Vivid", "鮮やか", "선명", "鮮豔")
+        GradePreset.Cinematic -> tr("电影", "Cinematic", "シネマ", "시네마", "電影")
+        GradePreset.Warm -> tr("暖阳", "Warm", "暖色", "따뜻함", "暖陽")
+        GradePreset.Cool -> tr("冷调", "Cool", "寒色", "차가움", "冷調")
+        GradePreset.Vintage -> tr("复古", "Vintage", "ヴィンテージ", "빈티지", "復古")
+        GradePreset.Mono -> tr("黑白", "Mono", "モノクロ", "흑백", "黑白")
+        GradePreset.Custom -> tr("自定义", "Custom", "カスタム", "사용자 지정", "自訂")
+    }
+
+internal val BeautyPreset.label: String
+    get() = when (this) {
+        BeautyPreset.Natural -> tr("自然", "Natural", "ナチュラル", "자연", "自然")
+        BeautyPreset.Standard -> tr("标准", "Standard", "標準", "표준", "標準")
+        BeautyPreset.Strong -> tr("强", "Strong", "強", "강하게", "強")
+    }
+
+internal val BeautyQuality.label: String
+    get() = when (this) {
+        BeautyQuality.Auto -> tr("自动", "Auto", "自動", "자동", "自動")
+        BeautyQuality.PowerSaver -> tr("省电", "Power saver", "省電力", "절전", "省電")
+        BeautyQuality.Standard -> tr("标准", "Standard", "標準", "표준", "標準")
+        BeautyQuality.High -> tr("高清", "High", "高画質", "고화질", "高清")
+    }
 
 @Composable
 private fun SettingsSection(

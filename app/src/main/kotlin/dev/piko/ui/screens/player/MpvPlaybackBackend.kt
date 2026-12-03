@@ -15,9 +15,14 @@ import dev.jdtech.mpv.MPVLib.MpvEvent
 import dev.jdtech.mpv.MPVLib.MpvFormat
 import dev.piko.shared.log.LogLevel
 import dev.piko.shared.log.PikoLog
+import dev.piko.shared.media.player.BeautyQuality
+import dev.piko.shared.media.player.EffectsApplyQueue
+import dev.piko.shared.media.player.EffectsApplyRequest
 import dev.piko.shared.media.player.ExternalSubtitle
 import dev.piko.shared.media.player.MPV_SUBTITLE_LANGUAGES
 import dev.piko.shared.media.player.MediaTrack
+import dev.piko.shared.media.player.MpvEffectsShader
+import dev.piko.shared.media.player.MpvEffectsShaderSession
 import dev.piko.shared.media.player.MpvVrShader
 import dev.piko.shared.media.player.MpvVrShaderSession
 import dev.piko.shared.media.player.PlaybackBackend
@@ -27,6 +32,7 @@ import dev.piko.shared.media.player.PlaybackTarget
 import dev.piko.shared.media.player.PlayerAspectRatio
 import dev.piko.shared.media.player.VideoDecodeMode
 import dev.piko.shared.media.player.VideoCropRegion
+import dev.piko.shared.media.player.VideoEffects
 import dev.piko.shared.media.player.VrModeState
 import dev.piko.shared.media.player.mpvSubtitleAddCommands
 import dev.piko.shared.media.player.mpvSubtitleSelectCommand
@@ -104,10 +110,11 @@ internal class MpvPlaybackBackend(
     // 以下字段只在 mpv-calls 线程上读写
     private var vrShaderLoaded = false
     private var vrVoRequested = false
+    private var vrPath: String? = null
     private var vrTransport: VrTransport? = null
     private var vrPassSize: Pair<Int, Int>? = null
     private var vrPassInitialized = false
-    private var vrLastShaderOpts: String? = null
+    private var lastShaderOpts: String? = null
     private var vrLoggedOutput: String? = null
     @Volatile private var vrObservedVo: String? = null
     @Volatile private var vrSurfaceWidth = 0
@@ -117,6 +124,30 @@ internal class MpvPlaybackBackend(
         execute = { task -> onMpv(task) },
         stopped = { released || destroyed },
         apply = ::applyVrRequest,
+    )
+
+    // 画面效果与 VR 一样放在 config-dir；写不进去时仍可用 mpv 的五个均衡器属性
+    @Volatile private var effectShaderSession: MpvEffectsShaderSession? = null
+    override val supportsVideoEffects: Boolean get() = !preview && !headless
+    private var currentVideoEffects by mutableStateOf(VideoEffects())
+    override val videoEffects: VideoEffects get() = currentVideoEffects
+    private enum class FxTransport { Params, Texture }
+
+    // 以下字段只在 mpv-calls 线程上读写
+    private var fxShaderLoaded = false
+    private var fxPath: String? = null
+    private var fxTransport: FxTransport? = null
+    private var fxBeautyLoaded = false
+    private var fxQuality: BeautyQuality? = null
+    private var fxPassSize: Pair<Int, Int>? = null
+    private var fxPassInitialized = false
+    @Volatile private var fxVoRequested = false
+    @Volatile private var hdrVideo = false
+    @Volatile private var fxUniformUnavailable = false
+    private val effectsApplyQueue = EffectsApplyQueue(
+        execute = { task -> onMpv(task) },
+        stopped = { released || destroyed },
+        apply = ::applyEffectsRequest,
     )
 
     override var audioTracks by mutableStateOf<List<MediaTrack>>(emptyList())
@@ -189,6 +220,7 @@ internal class MpvPlaybackBackend(
     init {
         val configDir = MpvConfig.prepare(context)
         vrShaderSession = if (preview || headless) null else MpvVrShaderSession(configDir)
+        effectShaderSession = if (preview || headless) null else MpvEffectsShaderSession(configDir)
         // 读取 config-dir 下的 fonts.conf 需要 config=yes；目录里没有 mpv.conf，不会读到别的配置
         mpv.setOptionString("config", "yes")
         mpv.setOptionString("config-dir", configDir.absolutePath)
@@ -272,6 +304,8 @@ internal class MpvPlaybackBackend(
             mpv.observeProperty("volume", MpvFormat.MPV_FORMAT_DOUBLE)
             mpv.observeProperty("video-params/aspect", MpvFormat.MPV_FORMAT_DOUBLE)
             mpv.observeProperty("video-params/rotate", MpvFormat.MPV_FORMAT_INT64)
+            // HDR 片源在 MAIN 阶段不是 gamma 空间，需要停美颜
+            mpv.observeProperty("video-params/gamma", MpvFormat.MPV_FORMAT_STRING)
             // 轨道增减（含 sub-add）改 count，切换改 aid、sid；任何一个变了都整份重读
             mpv.observeProperty("track-list/count", MpvFormat.MPV_FORMAT_INT64)
             mpv.observeProperty("aid", MpvFormat.MPV_FORMAT_STRING)
@@ -457,6 +491,14 @@ internal class MpvPlaybackBackend(
         vrApplyQueue.submit(next)
     }
 
+    override fun setVideoEffects(effects: VideoEffects) {
+        if (!supportsVideoEffects || released) return
+        val next = effects.normalized()
+        if (next == currentVideoEffects) return
+        currentVideoEffects = next
+        effectsApplyQueue.submit(next)
+    }
+
     /** 只在 mpv-calls 线程上调用。 */
     private fun applyVrRequest(request: VrApplyRequest) {
         if (destroyed || released) return
@@ -467,15 +509,15 @@ internal class MpvPlaybackBackend(
                 // VR 投影参数走 vo=gpu-next 的 //!PARAM：拖动时只更新 glsl-shader-opts，
                 // 不重写文件、不重编译 GLSL。gpu 留在列表里作为兜底，真机不支持 libplacebo 时仍能出画面。
                 mpv.setPropertyString("vo", if (vrUniformUnavailable) VIDEO_OUTPUT else VR_VIDEO_OUTPUT)
-                mpv.command(arrayOf("no-osd", "change-list", "glsl-shaders", "clr", ""))
+                setVrPath(null)
                 vrVoRequested = true
                 vrShaderLoaded = false
                 vrTransport = null
-                vrLastShaderOpts = null
+                lastShaderOpts = null
             }
             // 已经建立 gpu-next 后，拖动只做一次属性写入；不读属性、不碰文件，也不重复绑定路径。
             if (!request.refreshOutput && vrShaderLoaded && vrTransport == VrTransport.Params) {
-                applyVrShaderOpts(mode)
+                updateShaderOpts()
                 return
             }
             if (vrUniformUnavailable && request.refreshOutput && vrObservedVo != VIDEO_OUTPUT) {
@@ -502,26 +544,26 @@ internal class MpvPlaybackBackend(
                 mpv.setPropertyDouble("video-pan-x", 0.0)
                 mpv.setPropertyDouble("video-pan-y", 0.0)
             }
-            mpv.command(arrayOf("no-osd", "change-list", "glsl-shaders", "set", path))
+            setVrPath(path)
             vrTransport = transport
             vrShaderLoaded = true
             if (transport == VrTransport.Params) {
-                applyVrShaderOpts(mode, force = true)
+                updateShaderOpts(force = true)
             } else {
-                vrLastShaderOpts = null
+                lastShaderOpts = null
             }
             logVrOutput(transport, pass)
         } else {
             if (vrShaderLoaded || vrVoRequested) {
-                mpv.command(arrayOf("no-osd", "change-list", "glsl-shaders", "clr", ""))
+                setVrPath(null)
             }
-            if (vrVoRequested) mpv.setPropertyString("vo", VIDEO_OUTPUT)
+            if (vrVoRequested && !fxVoRequested) mpv.setPropertyString("vo", VIDEO_OUTPUT)
             vrShaderLoaded = false
             vrVoRequested = false
             vrTransport = null
             vrPassSize = null
             vrPassInitialized = false
-            vrLastShaderOpts = null
+            lastShaderOpts = null
             vrLoggedOutput = null
             session.clear()
             if (currentAspectRatio == PlayerAspectRatio.RegionCrop) {
@@ -533,12 +575,191 @@ internal class MpvPlaybackBackend(
         }
     }
 
-    private fun applyVrShaderOpts(mode: VrModeState, force: Boolean = false) {
-        val opts = MpvVrShader.shaderOptsOf(mode)
-        if (force || opts != vrLastShaderOpts) {
-            mpv.setPropertyString("glsl-shader-opts", opts)
-            vrLastShaderOpts = opts
+    /**
+     * `glsl-shader-opts` 是一整条属性，VR 与效果必须合并后一次写入；两者参数名不重叠。
+     * 纹理路径的参数写在着色器文件里，不参与这里。
+     */
+    private fun updateShaderOpts(force: Boolean = false) {
+        val parts = buildList {
+            if (vrShaderLoaded && vrTransport == VrTransport.Params) {
+                add(
+                    MpvVrShader.shaderOptsOf(
+                        currentVrMode,
+                        vrPath?.let { File(it).nameWithoutExtension },
+                    ),
+                )
+            }
+            if (fxShaderLoaded && fxTransport == FxTransport.Params) {
+                add(
+                    MpvEffectsShader.shaderOptsOf(
+                        currentVideoEffects,
+                        fxPath?.let { File(it).nameWithoutExtension },
+                    ),
+                )
+            }
         }
+        val opts = parts.joinToString(",")
+        if (force || opts != lastShaderOpts) {
+            mpv.setPropertyString("glsl-shader-opts", opts)
+            lastShaderOpts = opts
+        }
+    }
+
+    /** 只在 mpv-calls 线程上调用。 */
+    private fun applyEffectsRequest(request: EffectsApplyRequest) {
+        if (destroyed || released) return
+        val base = request.effects.effective()
+        if (request.refreshOutput) {
+            val gamma = runCatching { mpv.getPropertyString("video-params/gamma") }.getOrNull()
+            hdrVideo = gamma == "pq" || gamma == "hlg"
+        }
+        // HDR 在 MAIN 阶段仍是 PQ/HLG 编码，肤色阈值不成立；只停美颜，调色照常。
+        val effects = if (hdrVideo) {
+            base.copy(beauty = base.beauty.copy(enabled = false, smooth = 0f, whiten = 0f, rosy = 0f))
+        } else {
+            base
+        }
+        applyEqualizer(effects)
+        applyDeband(effects)
+        val session = effectShaderSession
+        val wantShader = effects.needsShader && session?.isAvailable == true
+        if (!wantShader) {
+            removeFxShader()
+            if (fxVoRequested && !currentVrMode.enabled) {
+                if (!vrUniformUnavailable) mpv.setPropertyString("vo", VIDEO_OUTPUT)
+                fxVoRequested = false
+            }
+            if (currentVrMode.enabled) fxVoRequested = false
+            return
+        }
+        // 优先 gpu-next：滑块只更新 uniform。VR 自己管 vo 时不要抢。
+        val observedVo = vrObservedVo ?: runCatching { mpv.getPropertyString("current-vo") }.getOrNull()
+        // VR 已经把 vo 切到 gpu-next 时，效果也依赖它；标记下来，退出 VR 时不要把 vo 收回 gpu。
+        if (currentVrMode.enabled && vrVoRequested && observedVo == "gpu-next") {
+            fxVoRequested = true
+        }
+        if (!vrUniformUnavailable && observedVo != "gpu-next" && !fxVoRequested && !currentVrMode.enabled) {
+            mpv.setPropertyString("vo", VR_VIDEO_OUTPUT)
+            fxVoRequested = true
+            return
+        }
+        val transport = if (observedVo == "gpu-next" && !vrUniformUnavailable && !fxUniformUnavailable) {
+            FxTransport.Params
+        } else {
+            FxTransport.Texture
+        }
+        val beauty = effects.beauty.active
+        val quality = effects.beauty.quality
+        val structureChanged = transport != fxTransport || beauty != fxBeautyLoaded ||
+            quality != fxQuality || !fxPassInitialized || request.refreshOutput
+        // 纹理路径把参数写在文件里，每次变化都必须重写；参数路径只在结构变化时重写。
+        val needsRewrite = structureChanged || transport == FxTransport.Texture
+        if (!needsRewrite && fxShaderLoaded) {
+            if (transport == FxTransport.Params) updateShaderOpts()
+            return
+        }
+        val pass = refreshFxPassSize(effects)
+        val path = session.write(effects, pass?.first, pass?.second, transport == FxTransport.Params) ?: return
+        fxTransport = transport
+        fxBeautyLoaded = beauty
+        fxQuality = quality
+        fxPassInitialized = true
+        fxShaderLoaded = true
+        setFxPath(path)
+        updateShaderOpts(force = true)
+        PikoLog.d(
+            "Player",
+            "画面效果：${transport.name.lowercase(Locale.ROOT)}，pass=" +
+                (pass?.let { "${it.first}x${it.second}" } ?: "source") + "，美颜=$beauty",
+        )
+    }
+
+    private fun applyEqualizer(effects: VideoEffects) {
+        mpv.setPropertyDouble("brightness", effects.brightness * 100.0)
+        mpv.setPropertyDouble("contrast", effects.contrast * 100.0)
+        mpv.setPropertyDouble("saturation", effects.saturation * 100.0)
+        mpv.setPropertyDouble("gamma", effects.gamma * 100.0)
+        mpv.setPropertyDouble("hue", effects.hue * 100.0)
+    }
+
+    private fun applyDeband(effects: VideoEffects) {
+        mpv.setPropertyString("deband", if (effects.deband) "yes" else "no")
+    }
+
+    private fun refreshFxPassSize(effects: VideoEffects): Pair<Int, Int>? {
+        val outputWidth = vrSurfaceWidth.takeIf { it > 0 }
+            ?: (runCatching { mpv.getPropertyInt("osd-width") }.getOrNull() ?: 0)
+        val outputHeight = vrSurfaceHeight.takeIf { it > 0 }
+            ?: (runCatching { mpv.getPropertyInt("osd-height") }.getOrNull() ?: 0)
+        val sourceWidth = runCatching { mpv.getPropertyInt("video-params/w") }.getOrNull() ?: 0
+        val sourceHeight = runCatching { mpv.getPropertyInt("video-params/h") }.getOrNull() ?: 0
+        // 旋转 90/270 时源宽高轴与显示轴对调，按字面尺寸算 pass 会让宽高比错位；
+        // 退回源分辨率跑，着色器里的采样偏移用 texOff 由 mpv 处理旋转。
+        val rotate = runCatching { mpv.getPropertyInt("video-params/rotate") }.getOrNull() ?: 0
+        if (rotate % 180 != 0) {
+            fxPassSize = null
+            return null
+        }
+        val scale = when {
+            !effects.beauty.active -> 1.25f
+            effects.beauty.quality == BeautyQuality.PowerSaver -> 0.75f
+            effects.beauty.quality == BeautyQuality.High -> 1.25f
+            effects.beauty.quality == BeautyQuality.Auto && sourceHeight > 1440 -> 0.75f
+            else -> 1.0f
+        }
+        // VR 开着重投影时，效果的输入已经是 VR pass 的输出，不能再按源尺寸放大。
+        val maxWidth = vrPassSize?.first?.takeIf { it > 0 } ?: sourceWidth
+        val maxHeight = vrPassSize?.second?.takeIf { it > 0 } ?: sourceHeight
+        fxPassSize = if (outputWidth <= 0 || outputHeight <= 0) {
+            null
+        } else {
+            val width = ceil(outputWidth * scale).toInt().let { if (maxWidth > 0) minOf(it, maxWidth) else it }
+            val height = ceil(outputHeight * scale).toInt().let { if (maxHeight > 0) minOf(it, maxHeight) else it }
+            width to height
+        }
+        return fxPassSize
+    }
+
+    /** VR 永远在效果前面；效果路径变化时只动自己，避免反复重载 VR。 */
+    private fun setVrPath(next: String?) {
+        if (vrPath == next) return
+        vrPath = next
+        setShaderList(listOfNotNull(next, fxPath))
+    }
+
+    private fun setFxPath(next: String?) {
+        if (fxPath == next) return
+        fxPath = next
+        setShaderList(listOfNotNull(vrPath, next))
+    }
+
+    /**
+     * 一次性替换整个列表：路径不含逗号时用 `set`（原子，不会在 VR 拖动时闪一帧），
+     * 含逗号才退回 `clr` + 逐个 `append`，避免 mpv 把路径里的逗号当列表分隔符。
+     */
+    private fun setShaderList(paths: List<String>) {
+        if (paths.isEmpty()) {
+            mpv.command(arrayOf("no-osd", "change-list", "glsl-shaders", "clr", ""))
+            return
+        }
+        if (paths.any { ',' in it }) {
+            mpv.command(arrayOf("no-osd", "change-list", "glsl-shaders", "clr", ""))
+            paths.forEach { mpv.command(arrayOf("no-osd", "change-list", "glsl-shaders", "append", it)) }
+        } else {
+            mpv.command(arrayOf("no-osd", "change-list", "glsl-shaders", "set", paths.joinToString(",")))
+        }
+    }
+
+    private fun removeFxShader() {
+        if (!fxShaderLoaded && fxPath == null) return
+        setFxPath(null)
+        fxShaderLoaded = false
+        fxTransport = null
+        fxBeautyLoaded = false
+        fxQuality = null
+        fxPassInitialized = false
+        lastShaderOpts = null
+        updateShaderOpts(force = true)
     }
 
     private fun logVrOutput(transport: VrTransport, pass: Pair<Int, Int>?) {
@@ -714,6 +935,7 @@ internal class MpvPlaybackBackend(
             mpv.setOptionString("force-window", "yes")
             if (restoreVideoOutput && !headless) {
                 val targetVo = when {
+                    fxVoRequested && !vrUniformUnavailable -> VR_VIDEO_OUTPUT
                     !currentVrMode.enabled || vrUniformUnavailable -> VIDEO_OUTPUT
                     else -> VR_VIDEO_OUTPUT
                 }
@@ -724,6 +946,9 @@ internal class MpvPlaybackBackend(
                 needsPausedRedrawOnResize = true
             }
             if (currentVrMode.enabled) vrApplyQueue.submit(currentVrMode, refreshOutput = true)
+            if (currentVideoEffects.effective().needsShader) {
+                effectsApplyQueue.submit(currentVideoEffects, refreshOutput = true)
+            }
         }
         pendingLoad?.let {
             pendingLoad = null
@@ -740,6 +965,9 @@ internal class MpvPlaybackBackend(
             mpv.setPropertyString("android-surface-size", "${width}x$height")
             if (currentVrMode.enabled && sizeChanged) {
                 vrApplyQueue.submit(currentVrMode, refreshOutput = true)
+            }
+            if (sizeChanged && currentVideoEffects.effective().needsShader) {
+                effectsApplyQueue.submit(currentVideoEffects, refreshOutput = true)
             }
             if (needsPausedRedrawOnResize) {
                 needsPausedRedrawOnResize = false
@@ -851,6 +1079,7 @@ internal class MpvPlaybackBackend(
                 destroyed = true
                 mpv.destroy()
                 vrShaderSession?.clear()
+                effectShaderSession?.clear()
             } finally {
                 destroyCompleted.complete(Unit)
             }
@@ -931,6 +1160,9 @@ internal class MpvPlaybackBackend(
                 // 只在阈值两侧切换，1.25x → 1.5x 这类同侧的改动不会重编译着色器
                 if (currentVrMode.enabled && MpvVrShader.passScaleFor(currentSpeed) != previousScale) {
                     vrApplyQueue.submit(currentVrMode, refreshOutput = true)
+                    if (currentVideoEffects.effective().needsShader) {
+                        effectsApplyQueue.submit(currentVideoEffects, refreshOutput = true)
+                    }
                 }
             }
             "volume" -> currentVolume = (value / 100).toFloat().coerceIn(0f, 1f)
@@ -955,10 +1187,20 @@ internal class MpvPlaybackBackend(
     override fun eventProperty(property: String, value: String) {
         if (property == "aid" || property == "sid") refreshTracks()
         else if (property == "hwdec-current" && fileLoaded) logDecoderState("hwdec-change")
+        else if (property == "video-params/gamma") {
+            val hdr = value == "pq" || value == "hlg"
+            if (hdr != hdrVideo) {
+                hdrVideo = hdr
+                effectsApplyQueue.submit(currentVideoEffects, refreshOutput = true)
+            }
+        }
         else if (property == "current-vo") {
             vrObservedVo = value
             if (currentVrMode.enabled && !released && !destroyed) {
                 vrApplyQueue.submit(currentVrMode, refreshOutput = true)
+            }
+            if (currentVideoEffects.effective().needsShader && !released && !destroyed) {
+                effectsApplyQueue.submit(currentVideoEffects, refreshOutput = true)
             }
         }
     }
@@ -994,6 +1236,7 @@ internal class MpvPlaybackBackend(
                 fileLoaded = true
                 attachPendingSubtitles()
                 if (currentVrMode.enabled) vrApplyQueue.submit(currentVrMode, refreshOutput = true)
+                effectsApplyQueue.submit(currentVideoEffects, refreshOutput = true)
             }
             MpvEvent.MPV_EVENT_SEEK -> isSeeking = true
             MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
@@ -1028,6 +1271,17 @@ internal class MpvPlaybackBackend(
             PikoLog.w("Player", "VR 参数着色器不可用，回退 gpu 纹理路径（$prefix）")
             vrApplyQueue.submit(currentVrMode, refreshOutput = true)
         }
+        if (level <= MPV_LOG_LEVEL_ERROR && !released && fxShaderLoaded && !fxUniformUnavailable &&
+            fxTransport == FxTransport.Params && isFxParamFailure(prefix, text)
+        ) {
+            fxUniformUnavailable = true
+            PikoLog.w("Player", "画面效果参数着色器不可用，回退纹理路径（$prefix）")
+            effectsApplyQueue.submit(currentVideoEffects, refreshOutput = true)
+        }
+        if (level <= MPV_LOG_LEVEL_ERROR && !released && isFxShaderFailure(prefix, text)) {
+            PikoLog.e("Player", "画面效果着色器失败，已移除（$prefix）：${text.trim()}")
+            onMpv { removeFxShader() }
+        }
         // 警告以上进应用日志。坏流会逐包刷同几句，最近记过的不再记，免得挤掉日志里别的内容。
         // 只比上一句不够：从切片开头解到第一个关键帧前，HEVC 解码器每个包交替报「PPS id out of range」
         // 与「Skipping invalid undecodable NALU」，一段就是几百行
@@ -1050,6 +1304,23 @@ internal class MpvPlaybackBackend(
         if (parameterFailure) return true
         return ("shader" in message || "hook" in message) &&
             ("gpu-next" in source || "libplacebo" in source)
+    }
+
+    private fun isFxParamFailure(prefix: String, text: String): Boolean {
+        val message = text.lowercase(Locale.ROOT)
+        val failed = listOf("fail", "error", "invalid", "missing", "unrecognized").any(message::contains)
+        if (!failed) return false
+        return "piko_temperature" in message || "piko_beauty" in message || "//!param" in message
+    }
+
+    private fun isFxShaderFailure(prefix: String, text: String): Boolean {
+        if (isFxParamFailure(prefix, text)) return false
+        val source = prefix.lowercase(Locale.ROOT)
+        val message = text.lowercase(Locale.ROOT)
+        val failed = listOf("fail", "error", "invalid", "missing", "unrecognized").any(message::contains)
+        if (!failed) return false
+        return "piko_fx" in source || "piko_fx" in message ||
+            "piko_skin_mask" in message || "piko_scale" in message
     }
 
     // 只在 mpv 的日志线程上读写。按加入先后排，满了挤掉最早的
