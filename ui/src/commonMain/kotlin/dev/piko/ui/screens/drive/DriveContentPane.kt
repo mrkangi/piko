@@ -472,6 +472,8 @@ internal fun DriveContentBody(
                                             onViewModeChange = onSelectViewMode,
                                             tileSize = tileSize,
                                             onTileSizeChange = onSelectTileSize,
+                                            groupMode = state.groupMode,
+                                            onGroupModeChange = state::changeGroupMode,
                                             perFolderSort = state.perFolderSort,
                                             onPerFolderSortChange = state::setPerFolderSortEnabled,
                                             foldersFirst = state.foldersFirst,

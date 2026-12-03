@@ -3678,6 +3678,10 @@ open class PikoDriveRepository(
     internal fun sortFilesFast(files: List<FileStat>, order: PikoFileSortOrder, parentId: String, foldersFirst: Boolean = true): List<FileStat> =
         sortFiles(files, order, parentId, driveTreeIndex.fastSortContext(), foldersFirst)
 
+    /** 列表按添加时间分组用的时间键，与「创建时间」排序一致。 */
+    fun originalCreatedAtMillis(files: List<FileStat>): Map<String, Long> =
+        driveTreeIndex.originalCreatedAtMillis(files)
+
     internal fun sortFiles(files: List<FileStat>, order: PikoFileSortOrder, parentId: String, context: SortContext, foldersFirst: Boolean = true): List<FileStat> {
         val (folders, regularFiles) = files.partition { it.isFolder }
         fun durationOf(file: FileStat): Long? = if (file.isFolder) {

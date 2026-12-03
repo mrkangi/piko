@@ -124,7 +124,7 @@ internal fun PosterCard(
     resolution: String? = null,
     /** 文件夹里直接放着归档条目，见 itemMarks。 */
     folderHasVault: Boolean = false,
-    /** 紧凑窗口：更多按钮移到封面左上角，标题不再为它让出一栏。 */
+    /** 移动端交互模型（手机与平板）：更多按钮移到封面左上角，标题不再为它让出一栏。 */
     compact: Boolean = false,
 ) {
     val item = file.filePresentation(title, original, tags, code, resolution, folderHasVault, isEmptyFolder)

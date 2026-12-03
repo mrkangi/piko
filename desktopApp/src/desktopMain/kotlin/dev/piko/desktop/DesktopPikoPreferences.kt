@@ -292,6 +292,15 @@ class DesktopPikoPreferences(
         driveViewMode.value = mode
     }
 
+    private val driveGroupMode = MutableStateFlow(settings.get(KEY_DRIVE_GROUP_MODE).ifEmpty { "WORK" })
+
+    override val driveGroupModeFlow: Flow<String> = driveGroupMode.asStateFlow()
+
+    override suspend fun setDriveGroupMode(mode: String) {
+        settings.set(KEY_DRIVE_GROUP_MODE, mode)
+        driveGroupMode.value = mode
+    }
+
     private val tileSizes = mutableMapOf<String, MutableStateFlow<String>>()
 
     private fun tileSize(view: String): MutableStateFlow<String> = synchronized(tileSizes) {
@@ -539,6 +548,7 @@ class DesktopPikoPreferences(
         const val KEY_NAME_PARSING = "ui.nameParsing"
         const val KEY_GRID_VIEW = "ui.gridView"
         const val KEY_DRIVE_VIEW_MODE = "ui.driveViewMode"
+        const val KEY_DRIVE_GROUP_MODE = "ui.driveGroupMode"
         fun tileSizeKey(view: String) = "ui.drive.tileSize.$view"
         const val KEY_CLIP_PANEL_OPEN = "ui.clipPanel.open"
         const val KEY_CLIP_PANEL_WIDTH = "ui.clipPanel.width"

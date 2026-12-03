@@ -54,9 +54,11 @@ import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -101,6 +103,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.piko.ui.adaptive.WidthClass
 import dev.piko.ui.adaptive.currentWidthClass
+import dev.piko.ui.adaptive.FormFactor
 import dev.piko.data.repository.FileCategory
 import dev.piko.data.repository.FileSortOrder
 import dev.piko.data.repository.label
@@ -109,6 +112,7 @@ import dev.piko.shared.data.field
 import dev.piko.shared.data.isAscending
 import dev.piko.ui.components.ContextMenuArea
 import dev.piko.shared.state.DriveFolderView
+import dev.piko.shared.state.DriveGroupMode
 import dev.piko.shared.state.DriveItemName
 import dev.piko.shared.state.driveItemName
 import dev.piko.shared.state.DriveListItem
@@ -263,6 +267,7 @@ internal fun DriveFileGrid(
     val latestLeadingItemCount by rememberUpdatedState(leadingItemCount)
     val widthClass = currentWidthClass()
     val compact = widthClass == WidthClass.Compact
+    val mobileCards = LocalPikoPlatform.current.formFactor == FormFactor.Mobile
     val horizontalPadding = gridHorizontalPadding(viewMode, widthClass)
     val itemSpacing = gridItemSpacing(viewMode, widthClass)
     // 整行项在网格视图里已有页边距，列表视图里自己缩进
@@ -371,7 +376,8 @@ internal fun DriveFileGrid(
                             locationLabel = hitLocations[file.id],
                             callbacks = callbacks,
                             moreButton = moreButton,
-                            compact = compact,
+                            compactRows = compact,
+                            mobileCards = mobileCards,
                             isEmptyFolder = file.isFolder && emptyFolders[file.id] == true,
                             folderHasVault = file.isFolder && file.id in vaultedFolders,
                             requestFocus = item.key == keyboardFocusTarget,
@@ -469,6 +475,7 @@ private fun gridItemSpacing(viewMode: DriveViewMode, widthClass: WidthClass): Dp
 internal fun DriveGridSkeleton(viewMode: DriveViewMode, tileSize: TileSize, modifier: Modifier = Modifier) {
     val widthClass = currentWidthClass()
     val compact = widthClass == WidthClass.Compact
+    val mobileCards = LocalPikoPlatform.current.formFactor == FormFactor.Mobile
     val itemSpacing = gridItemSpacing(viewMode, widthClass)
     val horizontalPadding = gridHorizontalPadding(viewMode, widthClass)
     SkeletonGroup(modifier = modifier.fillMaxSize()) {
@@ -484,7 +491,7 @@ internal fun DriveGridSkeleton(viewMode: DriveViewMode, tileSize: TileSize, modi
                 val titleFraction = SkeletonTitleWidths[index % SkeletonTitleWidths.size]
                 when (viewMode) {
                     DriveViewMode.LIST -> FileRowSkeleton(titleFraction = titleFraction, compact = compact)
-                    DriveViewMode.POSTER -> PosterCardSkeleton(titleFraction, compact = compact)
+                    DriveViewMode.POSTER -> PosterCardSkeleton(titleFraction, compact = mobileCards)
                 }
             }
         }
@@ -573,7 +580,8 @@ private fun DriveCell(
     locationLabel: String?,
     callbacks: DriveItemCallbacks,
     moreButton: Boolean,
-    compact: Boolean,
+    compactRows: Boolean,
+    mobileCards: Boolean,
     isEmptyFolder: Boolean,
     folderHasVault: Boolean,
     requestFocus: Boolean,
@@ -655,7 +663,7 @@ private fun DriveCell(
                 code = text.code,
                 resolution = text.resolution,
                 folderHasVault = folderHasVault,
-                compact = compact,
+                compact = mobileCards,
             )
             DriveViewMode.LIST -> FileListItem(
                 file = file,
@@ -676,7 +684,7 @@ private fun DriveCell(
                 tags = text.tags,
                 code = text.code,
                 folderHasVault = folderHasVault,
-                compact = compact,
+                compact = compactRows,
             )
         }
     }
@@ -719,6 +727,8 @@ internal fun DriveListHeader(
     onViewModeChange: (DriveViewMode) -> Unit,
     tileSize: TileSize,
     onTileSizeChange: (TileSize) -> Unit,
+    groupMode: DriveGroupMode = DriveGroupMode.WORK,
+    onGroupModeChange: ((DriveGroupMode) -> Unit)? = null,
     perFolderSort: Boolean = false,
     onPerFolderSortChange: ((Boolean) -> Unit)? = null,
     foldersFirst: Boolean = true,
@@ -748,8 +758,8 @@ internal fun DriveListHeader(
         AdaptiveBar(
             modifier = Modifier.fillMaxWidth().height(48.dp),
             leading = listOfNotNull(
-                BarItem("sort", 30, sortOverflowActions(sortOrder, onSortChange, perFolderSort, onPerFolderSortChange, foldersFirst, onFoldersFirstChange)) {
-                    SortButton(sortOrder, onSortChange, perFolderSort, onPerFolderSortChange, foldersFirst, onFoldersFirstChange)
+                BarItem("sort", 30, sortOverflowActions(sortOrder, onSortChange, perFolderSort, onPerFolderSortChange, foldersFirst, onFoldersFirstChange, groupMode, onGroupModeChange)) {
+                    SortButton(sortOrder, onSortChange, perFolderSort, onPerFolderSortChange, foldersFirst, onFoldersFirstChange, groupMode, onGroupModeChange)
                 },
                 BarItem("filter", 20, typeFilterOverflowActions(typeFilter, availableTypes, onTypeFilterChange)) {
                     TypeFilterButton(typeFilter, availableTypes, onTypeFilterChange)
@@ -772,6 +782,8 @@ internal fun sortOverflowActions(
     onPerFolderSortChange: ((Boolean) -> Unit)? = null,
     foldersFirst: Boolean = true,
     onFoldersFirstChange: ((Boolean) -> Unit)? = null,
+    groupMode: DriveGroupMode = DriveGroupMode.WORK,
+    onGroupModeChange: ((DriveGroupMode) -> Unit)? = null,
 ): List<SheetAction> = buildList {
     PikoSortField.entries.forEach { field ->
         val current = field.owns(sortOrder)
@@ -785,6 +797,22 @@ internal fun sortOverflowActions(
                 checked = current,
             ),
         )
+    }
+    if (onGroupModeChange != null) {
+        DriveGroupMode.entries.forEach { mode ->
+            add(
+                SheetAction(
+                    when (mode) {
+                        DriveGroupMode.WORK -> Icons.Outlined.Folder
+                        DriveGroupMode.ADDED_TIME -> Icons.Outlined.CalendarMonth
+                    },
+                    mode.label,
+                    { onGroupModeChange(mode) },
+                    group = ActionGroup.Grouping,
+                    checked = mode == groupMode,
+                ),
+            )
+        }
     }
     if (onFoldersFirstChange != null) {
         add(SheetAction(
@@ -835,6 +863,8 @@ internal fun SortButton(
     onPerFolderSortChange: ((Boolean) -> Unit)? = null,
     foldersFirst: Boolean = true,
     onFoldersFirstChange: ((Boolean) -> Unit)? = null,
+    groupMode: DriveGroupMode = DriveGroupMode.WORK,
+    onGroupModeChange: ((DriveGroupMode) -> Unit)? = null,
 ) {
     var showMenu by remember { mutableStateOf(false) }
     Box {
@@ -858,6 +888,24 @@ internal fun SortButton(
                     shape = menuItemShape(index, fields.size),
                     trailingIcon = { if (isCurrent) SortDirectionIcon(sortOrder) },
                 )
+            }
+            if (onGroupModeChange != null) {
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
+                DriveGroupMode.entries.forEach { mode ->
+                    DropdownMenuItem(
+                        onClick = {
+                            showMenu = false
+                            onGroupModeChange(mode)
+                        },
+                        text = { Text(mode.label) },
+                        trailingIcon = {
+                            if (mode == groupMode) Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                        },
+                    )
+                }
             }
             val optionCount = (if (onFoldersFirstChange != null) 1 else 0) + (if (onPerFolderSortChange != null) 1 else 0)
             if (optionCount > 0) {

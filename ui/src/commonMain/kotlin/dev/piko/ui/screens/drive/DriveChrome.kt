@@ -263,6 +263,8 @@ internal fun DriveDesktopHeader(
             onPerFolderSortChange = state::setPerFolderSortEnabled,
             foldersFirst = state.foldersFirst,
             onFoldersFirstChange = state::updateFoldersFirst,
+            groupMode = state.groupMode,
+            onGroupModeChange = state::changeGroupMode,
             typeFilter = state.typeFilter,
             availableTypes = state.availableTypes,
             onTypeFilterChange = state::updateTypeFilter,
@@ -446,6 +448,8 @@ private fun CompactSortChip(state: DriveScreenState) {
             onPerFolderSortChange = state::setPerFolderSortEnabled,
             foldersFirst = state.foldersFirst,
             onFoldersFirstChange = state::updateFoldersFirst,
+            groupMode = state.groupMode,
+            onGroupModeChange = state::changeGroupMode,
         ),
     )
 }

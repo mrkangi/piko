@@ -125,6 +125,7 @@ class SessionManager(private val context: Context) : PikoUserPreferences {
         val NAME_PARSING_ENABLED = booleanPreferencesKey("name_parsing_enabled")
         val WATERFALL_VIEW_ENABLED = booleanPreferencesKey("waterfall_view_enabled")
         val DRIVE_VIEW_MODE = stringPreferencesKey("drive_view_mode")
+        val DRIVE_GROUP_MODE = stringPreferencesKey("drive_group_mode")
         fun driveTileSize(view: String) = stringPreferencesKey("drive_tile_size_$view")
         val CLIP_PANEL_OPEN = booleanPreferencesKey("clip_panel_open")
         val CLIP_PANEL_WIDTH = floatPreferencesKey("clip_panel_width")
@@ -461,6 +462,14 @@ class SessionManager(private val context: Context) : PikoUserPreferences {
     override suspend fun setDriveViewMode(mode: String) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.DRIVE_VIEW_MODE] = mode
+        }
+    }
+
+    override val driveGroupModeFlow: Flow<String> = preference { it[PreferencesKeys.DRIVE_GROUP_MODE] ?: "WORK" }
+
+    override suspend fun setDriveGroupMode(mode: String) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.DRIVE_GROUP_MODE] = mode
         }
     }
 
