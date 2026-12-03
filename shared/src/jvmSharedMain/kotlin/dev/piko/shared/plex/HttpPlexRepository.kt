@@ -582,6 +582,9 @@ internal class HttpPlexRepository(
         val container = media?.string("container").orEmpty()
         val thumb = item.string("thumb").orEmpty()
         val lastViewed = item.long("lastViewedAt")
+        val created = item.long("addedAt")?.let { Instant.fromEpochSeconds(it).toString() }
+            ?: item.long("updatedAt")?.let { Instant.fromEpochSeconds(it).toString() }
+            ?: ""
         val stat = FileStat(
             id = location.id,
             parentId = parent,
@@ -594,8 +597,8 @@ internal class HttpPlexRepository(
                     if (container.isBlank()) "video/mp4" else "video/$container"
                 else -> ""
             },
-            modifiedTime = "",
-            createdTime = "",
+            modifiedTime = item.long("updatedAt")?.let { Instant.fromEpochSeconds(it).toString() } ?: created,
+            createdTime = created,
             phase = TaskPhase.COMPLETE,
             fileExtension = container.takeIf { it.isNotBlank() }?.let { ".$it" }.orEmpty(),
             thumbnailLink = thumb.takeIf { it.isNotBlank() }?.let { withToken(normalizeBase(base) + it, token) }.orEmpty(),

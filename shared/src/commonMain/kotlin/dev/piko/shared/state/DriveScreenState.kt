@@ -453,8 +453,7 @@ class DriveScreenState(
     /** 普通目录里按添加时间分组；搜索、资料库与压缩包仍保持平铺。 */
     private val isTimeGrouped: Boolean by derivedStateOf {
         groupMode == DriveGroupMode.ADDED_TIME && !isSearching && libraryView == null &&
-            archiveView == null && !usesFolderStructure &&
-            (!isVirtualPlace || isLocalPlace || isDevicePlace || isLanPlace || importPreviewView != null)
+            archiveView == null && !usesFolderStructure
     }
 
     private fun timeGroupItems(includeCollapsed: Boolean): List<DriveListItem> {

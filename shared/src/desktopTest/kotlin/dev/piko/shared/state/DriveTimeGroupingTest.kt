@@ -109,5 +109,56 @@ class DriveTimeGroupingTest {
         assertEquals(listOf(dayId(2026, 12, 3), "time:undated"), headers.map { it.blockId })
     }
 
+    @Test
+    fun localMountWithoutCreatedTimeFallsBackToModifiedTime() {
+        val listed = items(
+            listOf(
+                FileStat(
+                    kind = FileKind.FILE,
+                    id = "piko-local-file:mount/abc",
+                    name = "from-mount.mp4",
+                    createdTime = "",
+                    modifiedTime = "2026-12-02T08:00:00Z",
+                ),
+            ),
+        )
+        assertEquals(
+            listOf(dayId(2026, 12, 2)),
+            listed.filterIsInstance<DriveListItem.SectionHeader>().map { it.blockId },
+        )
+    }
+
+    @Test
+    fun lanShareWithoutCreatedTimeFallsBackToModifiedTime() {
+        val listed = items(
+            listOf(
+                FileStat(
+                    kind = FileKind.FILE,
+                    id = "piko-lan-file:peer/share/abc",
+                    name = "from-lan.mp4",
+                    createdTime = "",
+                    modifiedTime = "2026-12-02T08:00:00Z",
+                ),
+            ),
+        )
+        assertEquals(
+            listOf(dayId(2026, 12, 2)),
+            listed.filterIsInstance<DriveListItem.SectionHeader>().map { it.blockId },
+        )
+    }
+
+    @Test
+    fun cloudFileWithoutCreatedTimeStaysUnknownEvenWithModifiedTime() {
+        val listed = items(
+            listOf(
+                file("cloud", "").copy(modifiedTime = "2026-12-02T08:00:00Z"),
+            ),
+        )
+        assertEquals(
+            listOf("time:undated"),
+            listed.filterIsInstance<DriveListItem.SectionHeader>().map { it.blockId },
+        )
+    }
+
     private fun dayId(year: Int, month: Int, day: Int) = "time:${LocalDate(year, month, day).toEpochDays()}"
 }

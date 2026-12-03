@@ -1,6 +1,10 @@
 package dev.piko.shared.state
 
 import dev.piko.shared.i18n.tr
+import dev.piko.shared.data.LocalLocation
+import dev.piko.shared.data.LanLocation
+import dev.piko.shared.data.JellyfinLocation
+import dev.piko.shared.data.PlexLocation
 import io.github.nihildigit.pikpak.FileStat
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -92,7 +96,17 @@ private fun timeGroupLabel(date: LocalDate, todayEpoch: Long): String {
     }
 }
 
-private fun createdAtOf(file: FileStat, createdAtMillis: Map<String, Long>): Long? =
-    file.params["piko_original_created_at"]?.toLongOrNull()
+private fun createdAtOf(file: FileStat, createdAtMillis: Map<String, Long>): Long? {
+    val created = file.params["piko_original_created_at"]?.toLongOrNull()
         ?: createdAtMillis[file.id]
-        ?: runCatching { Instant.parse(file.createdTime).toEpochMilliseconds() }.getOrNull()
+        ?: parseMillis(file.createdTime)
+    // Android SAF、局域网共享与部分 WebDAV/Jellyfin/Plex 只返回修改时间，没有创建时间；挂载位置用修改时间兜底。
+    // 云端仍只认创建时间，避免把改名/移动误当成新的添加日期。
+    return created ?: if (usesFilesystemModifiedTime(file.id)) parseMillis(file.modifiedTime) else null
+}
+
+private fun usesFilesystemModifiedTime(id: String): Boolean =
+    LocalLocation.isLocal(id) || LanLocation.isLan(id) || JellyfinLocation.isJellyfin(id) || PlexLocation.isPlex(id)
+
+private fun parseMillis(value: String): Long? =
+    runCatching { Instant.parse(value).toEpochMilliseconds() }.getOrNull()
