@@ -65,6 +65,7 @@ import dev.piko.shared.media.player.PlaylistEntry
 import dev.piko.shared.media.player.VideoCropRegion
 import dev.piko.shared.media.player.VideoDecodeMode
 import dev.piko.shared.media.player.VideoEffects
+import dev.piko.shared.media.player.VideoEffectsStatus
 import dev.piko.shared.media.player.VrModeState
 import dev.piko.ui.components.CompactMediaLoadingIndicator
 import dev.piko.ui.components.LocalPointerSource
@@ -101,6 +102,7 @@ fun MobilePlayerControls(
     vrMode: VrModeState? = null,
     onVrModeChange: (VrModeState) -> Unit = {},
     videoEffects: VideoEffects? = null,
+    videoEffectsStatus: VideoEffectsStatus = VideoEffectsStatus.Off,
     onVideoEffectsChange: (VideoEffects) -> Unit = {},
     /** 拖动画面转视角的增量；由状态持有者同步累加，见 PlayerScreenState.panVr。 */
     onVrPan: (deltaYawRadians: Float, deltaPitchRadians: Float) -> Unit = { _, _ -> },
@@ -722,6 +724,7 @@ fun MobilePlayerControls(
                 aspectRatio = if (vrEnabled) null else aspectRatio,
                 vrMode = vrMode,
                 videoEffects = videoEffects,
+                videoEffectsStatus = videoEffectsStatus,
                 decodeMode = decodeMode,
                 onDecodeModeChange = onDecodeModeChange,
                 seekStepSeconds = seekStepSeconds,

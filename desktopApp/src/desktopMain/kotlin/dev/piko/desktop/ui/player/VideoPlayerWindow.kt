@@ -418,6 +418,7 @@ private fun VideoPlayerContent(
                 onVrPan = state::panVr,
                 onVrZoom = state::zoomVr,
                 videoEffects = state.videoEffects.takeIf { state.supportsVideoEffects },
+                videoEffectsStatus = state.videoEffectsStatus,
                 onVideoEffectsChange = state::updateVideoEffects,
                 cropRegion = state.cropRegion,
                 videoAspect = state.videoAspect,

@@ -748,6 +748,17 @@ internal fun PlayerBottomBar(
             if (compactRow) {
                 // 窄屏只把最常用的两枚留在栏内，其余进「更多」：360dp 竖屏里时间、
                 // 倍速、选集、VR、旋转、全屏同时排一行会把时间挤到换行
+                // 画面效果是本次新增的主功能，常驻一格，不再只藏在「更多」里。
+                if (onPictureClick != null) {
+                    PlayerIconButton(
+                        icon = Icons.Outlined.Palette,
+                        label = tr("画面调整", "Picture effects", "画質調整", "화면 조정", "畫面調整"),
+                        onClick = onPictureClick,
+                        active = videoEffectsEnabled,
+                        containerSize = iconContainer,
+                        iconSize = iconSize,
+                    )
+                }
                 if (qualityOptions.isNotEmpty() || playbackSpeed != null || showEpisodes ||
                     (vrMode != null && onVrToggle != null) || volume != null ||
                     onTracksClick != null || onStatsClick != null || onPictureClick != null

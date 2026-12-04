@@ -33,6 +33,7 @@ import dev.piko.shared.media.player.PlayerAspectRatio
 import dev.piko.shared.media.player.VideoDecodeMode
 import dev.piko.shared.media.player.VideoCropRegion
 import dev.piko.shared.media.player.VideoEffects
+import dev.piko.shared.media.player.VideoEffectsStatus
 import dev.piko.shared.media.player.VrModeState
 import dev.piko.shared.media.player.mpvSubtitleAddCommands
 import dev.piko.shared.media.player.mpvSubtitleSelectCommand
@@ -131,6 +132,8 @@ internal class MpvPlaybackBackend(
     override val supportsVideoEffects: Boolean get() = !preview && !headless
     private var currentVideoEffects by mutableStateOf(VideoEffects())
     override val videoEffects: VideoEffects get() = currentVideoEffects
+    private var effectsStatus by mutableStateOf(VideoEffectsStatus.Off)
+    override val videoEffectsStatus: VideoEffectsStatus get() = effectsStatus
     private enum class FxTransport { Params, Texture }
 
     // 以下字段只在 mpv-calls 线程上读写
@@ -624,6 +627,7 @@ internal class MpvPlaybackBackend(
         val session = effectShaderSession
         val wantShader = effects.needsShader && session?.isAvailable == true
         if (!wantShader) {
+            effectsStatus = VideoEffectsStatus.Off
             removeFxShader()
             if (fxVoRequested && !currentVrMode.enabled) {
                 if (!vrUniformUnavailable) mpv.setPropertyString("vo", VIDEO_OUTPUT)
@@ -667,6 +671,11 @@ internal class MpvPlaybackBackend(
         fxShaderLoaded = true
         setFxPath(path)
         updateShaderOpts(force = true)
+        effectsStatus = if (transport == FxTransport.Params) {
+            VideoEffectsStatus.Active
+        } else {
+            VideoEffectsStatus.Fallback
+        }
         PikoLog.d(
             "Player",
             "画面效果：${transport.name.lowercase(Locale.ROOT)}，pass=" +
@@ -1280,6 +1289,7 @@ internal class MpvPlaybackBackend(
         }
         if (level <= MPV_LOG_LEVEL_ERROR && !released && isFxShaderFailure(prefix, text)) {
             PikoLog.e("Player", "画面效果着色器失败，已移除（$prefix）：${text.trim()}")
+            effectsStatus = VideoEffectsStatus.Failed
             onMpv { removeFxShader() }
         }
         // 警告以上进应用日志。坏流会逐包刷同几句，最近记过的不再记，免得挤掉日志里别的内容。

@@ -21,8 +21,6 @@ object MpvEffectsShader {
     const val FILE_SUFFIX = ".glsl"
 
     private const val TEXTURE_NAME = "PIKO_FX_PARAMS"
-    private const val BLUR_H_NAME = "PIKO_FX_BLUR_H"
-    private const val BLUR_NAME = "PIKO_FX_BLUR"
     private const val TEXTURE_WIDTH = 16
 
     /** 参数按固定顺序编码；着色器解码顺序与此完全一致。 */
@@ -80,12 +78,6 @@ object MpvEffectsShader {
             }
             append(helpers(passWidth))
             append("\n")
-            if (beauty) {
-                append(blurPass(horizontal = true, passWidth = passWidth, passHeight = passHeight))
-                append("\n")
-                append(blurPass(horizontal = false, passWidth = passWidth, passHeight = passHeight))
-                append("\n")
-            }
             append(compositePass(beauty, passWidth, passHeight))
         }
     }
@@ -166,7 +158,7 @@ object MpvEffectsShader {
 
     private fun helpers(passWidth: Int?): String = """
         float piko_scale() {
-            ${if (passWidth != null && passWidth > 0) "return max(HOOKED_size.x / $passWidth, 1.0);" else "return 1.0;"}
+            ${if (passWidth != null && passWidth > 0) "return max(HOOKED_size.x / $passWidth.0, 1.0);" else "return 1.0;"}
         }
 
         float piko_luma(vec3 c) {
@@ -184,8 +176,8 @@ object MpvEffectsShader {
         float piko_skin_mask(vec3 c) {
             float cb = -0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b + 0.5;
             float cr = 0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b + 0.5;
-            return piko_soft_window(cb, 0.301961, 0.498039, 0.03) *
-                   piko_soft_window(cr, 0.521569, 0.678431, 0.03);
+            return piko_soft_window(cb, 0.28, 0.52, 0.04) *
+                   piko_soft_window(cr, 0.50, 0.70, 0.04);
         }
 
         float piko_edge() {
@@ -200,49 +192,9 @@ object MpvEffectsShader {
             float l22 = piko_luma(HOOKED_texOff(vec2(s, s)).rgb);
             float gx = (l02 + 2.0 * l12 + l22) - (l00 + 2.0 * l10 + l20);
             float gy = (l20 + 2.0 * l21 + l22) - (l00 + 2.0 * l01 + l02);
-            return clamp(sqrt(gx * gx + gy * gy) * 10.0, 0.0, 1.0);
+            return clamp(sqrt(gx * gx + gy * gy) * 4.0, 0.0, 1.0);
         }
     """.trimIndent()
-
-    private fun blurPass(
-        horizontal: Boolean,
-        passWidth: Int?,
-        passHeight: Int?,
-    ): String = buildString {
-        append("//!HOOK MAINPRESUB\n")
-        append("//!BIND HOOKED\n")
-        if (horizontal) {
-            append("//!SAVE ").append(BLUR_H_NAME).append('\n')
-        } else {
-            append("//!BIND ").append(BLUR_H_NAME).append('\n')
-            append("//!SAVE ").append(BLUR_NAME).append('\n')
-        }
-        append(halfSizeLines(passWidth, passHeight))
-        append("//!DESC Piko beauty blur ").append(if (horizontal) "H" else "V").append('\n')
-        append("vec4 hook() {\n")
-        append("    piko_load_params();\n")
-        append("    if (piko_beauty_smooth <= 0.001) return ")
-        if (horizontal) append("HOOKED_tex(HOOKED_pos);\n") else append(BLUR_H_NAME).append("_tex(HOOKED_pos);\n")
-        append("    float r = 8.0 * piko_scale();\n")
-        if (horizontal) {
-            append("    vec2 o = vec2(r, 0.0);\n")
-            append("    vec4 c = HOOKED_tex(HOOKED_pos) * 0.258;\n")
-            append("    c += (HOOKED_texOff(o) + HOOKED_texOff(-o)) * 0.207;\n")
-            append("    c += (HOOKED_texOff(2.0 * o) + HOOKED_texOff(-2.0 * o)) * 0.120;\n")
-            append("    c += (HOOKED_texOff(3.0 * o) + HOOKED_texOff(-3.0 * o)) * 0.044;\n")
-        } else {
-            append("    vec2 o = vec2(0.0, r);\n")
-            append("    vec4 c = ").append(BLUR_H_NAME).append("_tex(HOOKED_pos) * 0.258;\n")
-            append("    c += (").append(BLUR_H_NAME).append("_texOff(o) + ")
-            append(BLUR_H_NAME).append("_texOff(-o)) * 0.207;\n")
-            append("    c += (").append(BLUR_H_NAME).append("_texOff(2.0 * o) + ")
-            append(BLUR_H_NAME).append("_texOff(-2.0 * o)) * 0.120;\n")
-            append("    c += (").append(BLUR_H_NAME).append("_texOff(3.0 * o) + ")
-            append(BLUR_H_NAME).append("_texOff(-3.0 * o)) * 0.044;\n")
-        }
-        append("    return c;\n")
-        append("}\n")
-    }
 
     private fun compositePass(
         beauty: Boolean,
@@ -251,9 +203,6 @@ object MpvEffectsShader {
     ): String = buildString {
         append("//!HOOK MAINPRESUB\n")
         append("//!BIND HOOKED\n")
-        if (beauty) {
-            append("//!BIND ").append(BLUR_NAME).append('\n')
-        }
         append(outputSizeLines(passWidth, passHeight))
         append("//!DESC Piko color grade")
         if (beauty) append(" + beauty")
@@ -271,7 +220,14 @@ object MpvEffectsShader {
         if (beauty) {
             append(
                 """
-                    vec3 low = PIKO_FX_BLUR_tex(HOOKED_pos).rgb;
+                    float r = 9.0 * piko_scale();
+                    vec3 low = (
+                        HOOKED_texOff(vec2(0.0, 0.0)).rgb * 0.20 +
+                        (HOOKED_texOff(vec2(r, 0.0)) + HOOKED_texOff(vec2(-r, 0.0)) +
+                         HOOKED_texOff(vec2(0.0, r)) + HOOKED_texOff(vec2(0.0, -r))).rgb * 0.12 +
+                        (HOOKED_texOff(vec2(r, r)) + HOOKED_texOff(vec2(-r, r)) +
+                         HOOKED_texOff(vec2(r, -r)) + HOOKED_texOff(vec2(-r, -r))).rgb * 0.08
+                    );
                     float mask = piko_skin_mask(c0);
                     float edge = piko_edge();
                     float atten = mask * (1.0 - edge) * piko_beauty_smooth;
@@ -321,15 +277,6 @@ object MpvEffectsShader {
             """.trimIndent(),
         )
     }
-
-    private fun halfSizeLines(passWidth: Int?, passHeight: Int?): String =
-        if (passWidth != null && passHeight != null && passWidth > 0 && passHeight > 0) {
-            val width = (passWidth + 1) / 2
-            val height = (passHeight + 1) / 2
-            "//!WIDTH $width\n//!HEIGHT $height\n"
-        } else {
-            "//!WIDTH HOOKED.w 2 /\n//!HEIGHT HOOKED.h 2 /\n"
-        }
 
     private fun outputSizeLines(passWidth: Int?, passHeight: Int?): String =
         if (passWidth != null && passHeight != null && passWidth > 0 && passHeight > 0) {

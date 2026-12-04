@@ -569,6 +569,7 @@ fun MediampVideoPlayerScreen(
                 onVrPan = state::panVr,
                 onVrZoom = state::zoomVr,
                 videoEffects = state.videoEffects.takeIf { state.supportsVideoEffects },
+                videoEffectsStatus = state.videoEffectsStatus,
                 onVideoEffectsChange = state::updateVideoEffects,
                 decodeMode = state.decodeMode.takeIf { state.decodeModeOptions.isNotEmpty() },
                 onDecodeModeChange = state::selectDecodeMode,

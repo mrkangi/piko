@@ -46,6 +46,7 @@ import dev.piko.shared.media.player.PlaylistEntry
 import dev.piko.shared.media.player.VideoCropRegion
 import dev.piko.shared.media.player.VideoDecodeMode
 import dev.piko.shared.media.player.VideoEffects
+import dev.piko.shared.media.player.VideoEffectsStatus
 import dev.piko.shared.media.player.VrModeState
 import dev.piko.ui.components.SheetAction
 import dev.piko.ui.i18n.stringResource
@@ -74,6 +75,7 @@ internal fun PlayerSheetsOverlay(
     aspectRatio: PlayerAspectRatio?,
     vrMode: VrModeState?,
     videoEffects: VideoEffects?,
+    videoEffectsStatus: VideoEffectsStatus,
     decodeMode: VideoDecodeMode?,
     seekStepSeconds: Int,
     longPressSpeed: Float,
@@ -157,6 +159,7 @@ internal fun PlayerSheetsOverlay(
             PlayerSheet.Picture -> videoEffects?.let { effects ->
                 PicturePanel(
                     effects = effects,
+                    status = videoEffectsStatus,
                     onChange = onVideoEffectsChange,
                 )
             }

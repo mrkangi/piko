@@ -26,6 +26,7 @@ import dev.piko.shared.media.player.PlaybackTarget
 import dev.piko.shared.media.player.PlayerAspectRatio
 import dev.piko.shared.media.player.VideoCropRegion
 import dev.piko.shared.media.player.VideoEffects
+import dev.piko.shared.media.player.VideoEffectsStatus
 import dev.piko.shared.media.player.VrModeState
 import kotlin.math.ln
 import dev.piko.shared.media.player.mpvSubtitleAddCommands
@@ -102,6 +103,8 @@ internal class MediampPlaybackBackend(
     override val supportsVideoEffects: Boolean get() = !preview && mpv != null
     private var currentVideoEffects by mutableStateOf(VideoEffects())
     override val videoEffects: VideoEffects get() = currentVideoEffects
+    private var effectsStatus by mutableStateOf(VideoEffectsStatus.Off)
+    override val videoEffectsStatus: VideoEffectsStatus get() = effectsStatus
 
     // 效果的 mpv 命令与文件写入放在单线程上，避免拖滑块时堵住 Compose 主线程。
     private val effectCalls = ThreadPoolExecutor(
@@ -603,6 +606,7 @@ internal class MediampPlaybackBackend(
         handle.setPropertyString("deband", if (effects.deband) "yes" else "no")
         val session = effectShaderSession
         if (!effects.needsShader || session?.isAvailable != true) {
+            effectsStatus = VideoEffectsStatus.Off
             removeFxShader(handle)
             return
         }
@@ -613,6 +617,7 @@ internal class MediampPlaybackBackend(
         fxQuality = effects.beauty.quality
         fxPassInitialized = true
         setFxPath(handle, path)
+        effectsStatus = VideoEffectsStatus.Fallback
         PikoLog.d(
             "Player",
             "画面效果：纹理，pass=" + (pass?.let { "${it.first}x${it.second}" } ?: "source") +

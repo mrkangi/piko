@@ -10,6 +10,9 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -71,6 +74,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -82,6 +86,7 @@ import androidx.compose.ui.backhandler.BackHandler
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -97,6 +102,7 @@ import dev.piko.shared.media.player.BeautyState
 import dev.piko.shared.media.player.GradePreset
 import dev.piko.shared.media.player.VideoDecodeMode
 import dev.piko.shared.media.player.VideoEffects
+import dev.piko.shared.media.player.VideoEffectsStatus
 import dev.piko.shared.media.player.PlaylistEntry
 import dev.piko.shared.media.player.VrEye
 import dev.piko.shared.media.player.VrModeState
@@ -153,7 +159,12 @@ internal fun PlayerSheetHost(
             // 选集与网盘字幕固定占七成高：按内容定高时几十项会顶满全屏，几项时又只露一条，
             // 字幕目录里进出一层面板还会跟着跳。其余面板内容少，按内容定高
             val fixedHeight = sheet == PlayerSheet.Episodes || sheet == PlayerSheet.DriveSubtitles
-            val height = if (fixedHeight) Modifier.fillMaxHeight(EPISODE_SHEET_HEIGHT_FRACTION) else Modifier
+            val height = when {
+                fixedHeight -> Modifier.fillMaxHeight(EPISODE_SHEET_HEIGHT_FRACTION)
+                // 画面调整要边看边调：占一半高度，上半屏保留视频
+                sheet == PlayerSheet.Picture -> Modifier.fillMaxHeight(PICTURE_SHEET_HEIGHT_FRACTION)
+                else -> Modifier
+            }
             Column(height.wheelStaysInSheet()) {
                 Text(
                     text = sheet.title,
@@ -1020,10 +1031,21 @@ internal val String.qualityLabel: String
 @Composable
 internal fun PicturePanel(
     effects: VideoEffects,
+    status: VideoEffectsStatus = VideoEffectsStatus.Off,
     onChange: (VideoEffects) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var showAdvanced by remember { mutableStateOf(false) }
+    var section by remember { mutableStateOf(PictureSection.Color) }
+    var savedForCompare by remember { mutableStateOf<VideoEffects?>(null) }
+    val latestEffects by rememberUpdatedState(effects)
+    // 按住对比时临时关掉效果；面板被划走也要恢复，不能让用户留在原片状态。
+    DisposableEffect(Unit) {
+        onDispose {
+            savedForCompare?.let(onChange)
+            savedForCompare = null
+        }
+    }
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -1059,8 +1081,48 @@ internal fun PicturePanel(
                     modifier = Modifier.weight(1f),
                 )
             }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = when (status) {
+                    VideoEffectsStatus.Off ->
+                        tr("效果未开启，或只使用基础调色", "Off or basic grading only", "オフ、または基本調整のみ", "꺼짐 또는 기본 보정만", "未開啟，或僅使用基礎調色")
+                    VideoEffectsStatus.Active ->
+                        tr("滤镜着色器已生效", "Filter shader active", "フィルターシェーダー有効", "필터 셰이더 활성", "濾鏡著色器已生效")
+                    VideoEffectsStatus.Fallback ->
+                        tr("兼容模式已生效", "Compatibility mode active", "互換モードで有効", "호환 모드로 활성", "相容模式已生效")
+                    VideoEffectsStatus.Failed ->
+                        tr("着色器加载失败，已回退到基础调色", "Shader failed; basic grading only", "シェーダー失敗、基本調整のみ", "셰이더 실패, 기본 보정만", "著色器載入失敗，已回退基礎調色")
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (status == VideoEffectsStatus.Failed) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ToggleButton(
+                checked = section == PictureSection.Color,
+                onCheckedChange = { section = PictureSection.Color },
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(tr("调色", "Color", "色調整", "색 보정", "調色"))
+            }
+            ToggleButton(
+                checked = section == PictureSection.Beauty,
+                onCheckedChange = { section = PictureSection.Beauty },
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(tr("美颜", "Beauty", "美顔", "뷰티", "美顏"))
+            }
+        }
+
+        if (section == PictureSection.Color) {
         SettingsSection(tr("滤镜预设", "Presets", "プリセット", "프리셋", "濾鏡預設")) {
             ChoiceGroup(
                 options = GradePreset.entries,
@@ -1161,7 +1223,9 @@ internal fun PicturePanel(
                 ) { onChange(effects.custom().copy(sharpen = it)) }
             }
         }
+        }
 
+        if (section == PictureSection.Beauty) {
         SettingsSection(
             tr("美颜", "Beauty", "美顔", "뷰티", "美顏"),
             trailing = if (effects.beauty.enabled) tr("开启", "On", "オン", "켬", "開啟") else null,
@@ -1241,6 +1305,7 @@ internal fun PicturePanel(
                 )
             }
         }
+        }
 
         SettingsSection(tr("其他", "Other", "その他", "기타", "其他")) {
             Row(
@@ -1267,8 +1332,28 @@ internal fun PicturePanel(
                 )
             }
             Spacer(Modifier.height(8.dp))
-            FilledTonalButton(onClick = { onChange(VideoEffects()) }) {
-                Text(tr("重置全部", "Reset all", "すべてリセット", "모두 초기화", "全部重設"))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(
+                    onClick = {},
+                    modifier = Modifier.pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown()
+                            val saved = latestEffects
+                            savedForCompare = saved
+                            onChange(saved.copy(enabled = false))
+                            waitForUpOrCancellation()
+                            if (savedForCompare != null) {
+                                onChange(saved)
+                                savedForCompare = null
+                            }
+                        }
+                    },
+                ) {
+                    Text(tr("按住对比原片", "Hold to compare", "長押しで比較", "길게 눌러 비교", "按住對比原片"))
+                }
+                FilledTonalButton(onClick = { onChange(VideoEffects()) }) {
+                    Text(tr("重置全部", "Reset all", "すべてリセット", "모두 초기화", "全部重設"))
+                }
             }
         }
     }
@@ -1482,6 +1567,8 @@ private val EPISODE_CARD_CORNER = 12.dp
 private val EPISODE_ROW_THUMB_WIDTH = 96.dp
 private const val LABEL_CONTAINER_ALPHA = 0.85f
 private const val EPISODE_SHEET_HEIGHT_FRACTION = 0.7f
+private const val PICTURE_SHEET_HEIGHT_FRACTION = 0.52f
+private enum class PictureSection { Color, Beauty }
 
 private val SEGMENT_GAP = 2.dp
 

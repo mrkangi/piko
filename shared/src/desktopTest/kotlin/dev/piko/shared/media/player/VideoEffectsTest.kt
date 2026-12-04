@@ -98,7 +98,7 @@ class VideoEffectsTest {
     }
 
     @Test
-    fun shaderWithBeautyHasThreePassesAndBlurChain() {
+    fun shaderWithBeautyKeepsSinglePassAndInlineLowPass() {
         val source = MpvEffectsShader.shaderSourceOf(
             effects = VideoEffects(
                 enabled = true,
@@ -109,11 +109,10 @@ class VideoEffectsTest {
             passHeight = 720,
             uniformParams = false,
         )
-        assertEquals(3, source.split("//!HOOK MAINPRESUB").size - 1)
-        assertTrue(source.contains("//!SAVE PIKO_FX_BLUR_H"))
-        assertTrue(source.contains("//!SAVE PIKO_FX_BLUR"))
+        assertEquals(1, source.split("//!HOOK MAINPRESUB").size - 1)
+        assertFalse(source.contains("PIKO_FX_BLUR"))
         assertTrue(source.contains("//!SIZE 16 1"))
-        assertTrue(source.contains("PIKO_FX_BLUR_tex"))
+        assertTrue(source.contains("HOOKED_texOff(vec2(r, r))"))
     }
 
     @Test
@@ -179,6 +178,19 @@ class VideoEffectsTest {
             shaderName = "piko_fx_1",
         )
         assertTrue(prefixed.contains("piko_fx_1/piko_sharpen=0.50000"))
+    }
+
+    @Test
+    fun shaderScaleUsesFloatLiteral() {
+        val source = MpvEffectsShader.shaderSourceOf(
+            effects = VideoEffects(enabled = true, temperature = 0.2f),
+            passWidth = 1280,
+            passHeight = 720,
+            uniformParams = true,
+        )
+        // GLSL 不做 float / int 隐式转换；这里回归曾经导致整份着色器编译失败的问题。
+        assertTrue(source.contains("HOOKED_size.x / 1280.0"))
+        assertFalse(Regex("""HOOKED_size\.x / \d+[,)]""").containsMatchIn(source))
     }
 
     private fun decodeHex(hex: String): FloatArray {

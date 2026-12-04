@@ -86,9 +86,9 @@ data class VideoEffects(
 @Serializable
 data class BeautyState(
     val enabled: Boolean = false,
-    val smooth: Float = 0.5f,
-    val whiten: Float = 0.3f,
-    val rosy: Float = 0f,
+    val smooth: Float = 0.72f,
+    val whiten: Float = 0.48f,
+    val rosy: Float = 0.05f,
     val quality: BeautyQuality = BeautyQuality.Auto,
 ) {
     fun normalized(): BeautyState = copy(
@@ -102,6 +102,9 @@ data class BeautyState(
 }
 
 enum class BeautyQuality { Auto, PowerSaver, Standard, High }
+
+/** 画面效果的后端着色器状态，用于在面板里给用户一个明确的反馈。 */
+enum class VideoEffectsStatus { Off, Active, Fallback, Failed }
 
 enum class GradePreset {
     Original,
@@ -184,9 +187,9 @@ enum class GradePreset {
 
 /** 预设之外的快捷美颜强度。 */
 enum class BeautyPreset(val smooth: Float, val whiten: Float, val rosy: Float) {
-    Natural(0.35f, 0.15f, 0.05f),
-    Standard(0.60f, 0.30f, 0.10f),
-    Strong(0.85f, 0.50f, 0.15f),
+    Natural(0.50f, 0.30f, 0.03f),
+    Standard(0.78f, 0.55f, 0.10f),
+    Strong(1.00f, 0.70f, 0.18f),
 }
 
 object VideoEffectsCodec {

@@ -121,6 +121,9 @@ class PlayerScreenState(
 
     val supportsVideoEffects: Boolean get() = backend.supportsVideoEffects
 
+    /** 画面效果着色器状态；读的是后端 Compose State，状态变化会触发重组。 */
+    val videoEffectsStatus: VideoEffectsStatus get() = backend.videoEffectsStatus
+
     /** 退避重连或换源途中。期间不报错，否则每次重连都会闪一次失败卡片。 */
     var isRecovering by mutableStateOf(false)
         private set
