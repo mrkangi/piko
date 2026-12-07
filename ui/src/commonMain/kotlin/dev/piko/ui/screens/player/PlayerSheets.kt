@@ -8,7 +8,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -75,6 +77,7 @@ import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -84,16 +87,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.backhandler.BackHandler
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil3.compose.AsyncImage
 import dev.piko.shared.media.ORIGINAL_QUALITY
+import dev.piko.shared.media.player.FrameLumaStats
 import dev.piko.shared.media.player.MediaTrack
 import dev.piko.shared.media.player.PlayerAspectRatio
 import dev.piko.shared.media.player.BeautyPreset
@@ -104,6 +116,8 @@ import dev.piko.shared.media.player.VideoDecodeMode
 import dev.piko.shared.media.player.VideoEffects
 import dev.piko.shared.media.player.VideoEffectsStatus
 import dev.piko.shared.media.player.PlaylistEntry
+import dev.piko.shared.media.player.PlayerFrameSnapshot
+import dev.piko.shared.media.player.PresetAdvisor
 import dev.piko.shared.media.player.VrEye
 import dev.piko.shared.media.player.VrModeState
 import dev.piko.shared.media.player.VrProjection
@@ -114,6 +128,8 @@ import dev.piko.ui.components.connectedToggleShapes
 import dev.piko.ui.components.SpoilerThumbnail
 import dev.piko.ui.components.verticalWheelScrollsRow
 import dev.piko.ui.components.wheelStaysInSheet
+import dev.piko.ui.platform.LocalPikoPlatform
+import dev.piko.ui.platform.resolveCoilModel
 import dev.piko.ui.screens.drive.withoutSavedState
 import kotlin.math.abs
 import dev.piko.data.auth.PlayerGestureDefaults
@@ -1032,13 +1048,31 @@ internal val String.qualityLabel: String
 internal fun PicturePanel(
     effects: VideoEffects,
     status: VideoEffectsStatus = VideoEffectsStatus.Off,
+    frameSnapshot: PlayerFrameSnapshot? = null,
+    effectsSplit: Float? = null,
+    onRequestFrame: () -> Unit = {},
+    onEffectsSplitChange: (Float?) -> Unit = {},
     onChange: (VideoEffects) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var showAdvanced by remember { mutableStateOf(false) }
+    var showBeautyAdvanced by remember { mutableStateOf(false) }
     var section by remember { mutableStateOf(PictureSection.Color) }
     var savedForCompare by remember { mutableStateOf<VideoEffects?>(null) }
     val latestEffects by rememberUpdatedState(effects)
+    LaunchedEffect(Unit) { onRequestFrame() }
+    val recommendedIntensity = frameSnapshot?.let {
+        PresetAdvisor.recommendedIntensity(it.stats, effects.preset)
+    }
+    val hasVisibleEffect = effects.enabled && (
+        effects.preset != GradePreset.Original ||
+            effects.needsShader ||
+            effects.brightness != 0f ||
+            effects.contrast != 0f ||
+            effects.saturation != 0f ||
+            effects.gamma != 0f ||
+            effects.hue != 0f
+        )
     // 按住对比时临时关掉效果；面板被划走也要恢复，不能让用户留在原片状态。
     DisposableEffect(Unit) {
         onDispose {
@@ -1123,106 +1157,226 @@ internal fun PicturePanel(
         }
 
         if (section == PictureSection.Color) {
-        SettingsSection(tr("滤镜预设", "Presets", "プリセット", "프리셋", "濾鏡預設")) {
-            ChoiceGroup(
-                options = GradePreset.entries,
-                isSelected = { it == effects.preset },
-                optionLabel = { it.label },
-                onSelect = { onChange(effects.withPreset(it)) },
-            )
-        }
-
-        SettingsSection(tr("基础调整", "Basic", "基本調整", "기본 조정", "基礎調整")) {
-            PictureSlider(
-                label = tr("亮度", "Brightness", "明るさ", "밝기", "亮度"),
-                value = effects.brightness,
-                range = -1f..1f,
-                valueText = signedPercent(effects.brightness),
-            ) { onChange(effects.custom().copy(brightness = it)) }
-            PictureSlider(
-                label = tr("对比度", "Contrast", "コントラスト", "대비", "對比度"),
-                value = effects.contrast,
-                range = -1f..1f,
-                valueText = signedPercent(effects.contrast),
-            ) { onChange(effects.custom().copy(contrast = it)) }
-            PictureSlider(
-                label = tr("饱和度", "Saturation", "彩度", "채도", "飽和度"),
-                value = effects.saturation,
-                range = -1f..1f,
-                valueText = signedPercent(effects.saturation),
-            ) { onChange(effects.custom().copy(saturation = it)) }
-            PictureSlider(
-                label = tr("伽马", "Gamma", "ガンマ", "감마", "伽馬"),
-                value = effects.gamma,
-                range = -1f..1f,
-                valueText = signedPercent(effects.gamma),
-            ) { onChange(effects.custom().copy(gamma = it)) }
-            PictureSlider(
-                label = tr("色相", "Hue", "色相", "색조", "色相"),
-                value = effects.hue,
-                range = -1f..1f,
-                valueText = signedPercent(effects.hue),
-            ) { onChange(effects.custom().copy(hue = it)) }
-        }
-
-        SettingsSection(
-            tr("风格", "Style", "スタイル", "스타일", "風格"),
-        ) {
-            ToggleButton(checked = showAdvanced, onCheckedChange = { showAdvanced = it }) {
-                Text(if (showAdvanced) tr("收起", "Collapse", "折りたたむ", "접기", "收合") else tr("展开", "Expand", "展開", "펼치기", "展開"))
-            }
-            if (showAdvanced) {
+            SettingsSection(tr("风格", "Looks", "スタイル", "스타일", "風格")) {
+                PresetGallery(
+                    selected = effects.preset,
+                    frameSnapshot = frameSnapshot,
+                    onSelect = { onChange(effects.withPreset(it)) },
+                )
                 Spacer(Modifier.height(8.dp))
-                PictureSlider(
-                    label = tr("色温", "Temperature", "色温度", "색온도", "色溫"),
-                    value = effects.temperature,
-                    range = -1f..1f,
-                    valueText = signedPercent(effects.temperature),
-                ) { onChange(effects.custom().copy(temperature = it)) }
-                PictureSlider(
-                    label = tr("色调", "Tint", "色合い", "색조", "色調"),
-                    value = effects.tint,
-                    range = -1f..1f,
-                    valueText = signedPercent(effects.tint),
-                ) { onChange(effects.custom().copy(tint = it)) }
-                PictureSlider(
-                    label = tr("自然饱和度", "Vibrance", "自然な彩度", "자연 채도", "自然飽和度"),
-                    value = effects.vibrance,
-                    range = -1f..1f,
-                    valueText = signedPercent(effects.vibrance),
-                ) { onChange(effects.custom().copy(vibrance = it)) }
-                PictureSlider(
-                    label = tr("阴影提亮", "Lift", "シャドウリフト", "섀도 리프트", "陰影提亮"),
-                    value = effects.lift,
-                    range = -1f..1f,
-                    valueText = signedPercent(effects.lift),
-                ) { onChange(effects.custom().copy(lift = it)) }
-                PictureSlider(
-                    label = tr("高光增益", "Gain", "ハイライトゲイン", "하이라이트 게인", "高光增益"),
-                    value = effects.gain,
-                    range = -1f..1f,
-                    valueText = signedPercent(effects.gain),
-                ) { onChange(effects.custom().copy(gain = it)) }
-                PictureSlider(
-                    label = tr("暗角", "Vignette", "周辺減光", "비네트", "暗角"),
-                    value = effects.vignette,
-                    range = 0f..1f,
-                    valueText = percent(effects.vignette),
-                ) { onChange(effects.custom().copy(vignette = it)) }
-                PictureSlider(
-                    label = tr("颗粒", "Grain", "粒子", "그레인", "顆粒"),
-                    value = effects.grain,
-                    range = 0f..1f,
-                    valueText = percent(effects.grain),
-                ) { onChange(effects.custom().copy(grain = it)) }
-                PictureSlider(
-                    label = tr("锐化", "Sharpen", "シャープ", "선명도", "銳化"),
-                    value = effects.sharpen,
-                    range = 0f..1f,
-                    valueText = percent(effects.sharpen),
-                ) { onChange(effects.custom().copy(sharpen = it)) }
+                Text(
+                    text = tr(
+                        "先选一个风格；不确定就按住下面的「对比原片」看差异",
+                        "Pick a look first; hold Compare below to see the difference",
+                        "まずスタイルを選び、下の比較を長押しして差を確認",
+                        "먼저 스타일을 고르고 아래 비교를 길게 눌러 차이를 확인하세요",
+                        "先選一個風格；不確定就按住下方的「對比原片」看差異",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-        }
+
+            if (effects.preset != GradePreset.Custom && effects.preset != GradePreset.Original) {
+                SettingsSection(
+                    tr("风格强度", "Look strength", "スタイル強度", "스타일 강도", "風格強度"),
+                    trailing = percent(effects.presetIntensity),
+                ) {
+                    Slider(
+                        value = effects.presetIntensity,
+                        onValueChange = { onChange(effects.withPresetIntensity(it)) },
+                        valueRange = 0f..1f,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = tr(
+                            "0% 等于原片，100% 是预设的完整效果",
+                            "0% is the original, 100% is the full look",
+                            "0% は原画、100% はプリセット全力",
+                            "0%는 원본, 100%는 프리셋 최대",
+                            "0% 等於原片，100% 是預設的完整效果",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (recommendedIntensity != null && frameSnapshot != null) {
+                        Spacer(Modifier.height(10.dp))
+                        LumaHistogram(frameSnapshot.stats)
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = tr(
+                                    "按当前画面亮度推荐 ${percent(recommendedIntensity)}",
+                                    "Suggested ${percent(recommendedIntensity)} for this frame",
+                                    "この画面の明るさから ${percent(recommendedIntensity)} を推奨",
+                                    "현재 화면 밝기 기준 ${percent(recommendedIntensity)} 추천",
+                                    "依目前畫面亮度推薦 ${percent(recommendedIntensity)}",
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            FilledTonalButton(
+                                onClick = { onChange(effects.withPresetIntensity(recommendedIntensity)) },
+                            ) {
+                                Text(tr("采用", "Apply", "適用", "적용", "採用"))
+                            }
+                        }
+                    }
+                }
+            }
+
+            SettingsSection(tr("A/B 对比", "A/B compare", "A/B 比較", "A/B 비교", "A/B 對比")) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ToggleButton(
+                        checked = effectsSplit != null,
+                        onCheckedChange = { enabled ->
+                            onEffectsSplitChange(if (enabled) 0.5f else null)
+                        },
+                        enabled = hasVisibleEffect,
+                    ) {
+                        Text(tr("分屏", "Split", "分割", "분할", "分割"))
+                    }
+                    Text(
+                        text = if (effectsSplit != null) {
+                            tr(
+                                "拖动画面上的竖线：左侧原片，右侧效果",
+                                "Drag the line: original on the left, effect on the right",
+                                "画面の縦線をドラッグ：左が原画、右が効果",
+                                "화면의 세로선을 끌어 왼쪽 원본, 오른쪽 효과로 비교",
+                                "拖動畫面上的直線：左側原片，右側效果",
+                            )
+                        } else {
+                            tr(
+                                "把同一帧的左右两侧放在一起看，适合确认强度和肤色",
+                                "Compare the same frame side by side to judge strength and skin tone",
+                                "同じフレームを左右に並べ、強さと肌色を確認",
+                                "같은 프레임을 좌우로 비교해 강도와 피부색을 확인",
+                                "把同一畫格的左右兩側放在一起看，適合確認強度與膚色",
+                            )
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            SettingsSection(tr("高级调整", "Advanced", "詳細調整", "고급 조정", "進階調整")) {
+                ToggleButton(checked = showAdvanced, onCheckedChange = { showAdvanced = it }) {
+                    Text(if (showAdvanced) tr("收起", "Collapse", "折りたたむ", "접기", "收合") else tr("展开", "Expand", "展開", "펼치기", "展開"))
+                }
+                if (showAdvanced) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = tr(
+                            "拖动任一滑块会切换到「自定义」",
+                            "Moving any slider switches to Custom",
+                            "スライダーを動かすとカスタムに切り替わります",
+                            "슬라이더를 움직이면 사용자 지정으로 전환됩니다",
+                            "拖動任一滑桿會切換到「自訂」",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = tr("基础", "Basic", "基本", "기본", "基礎"),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    PictureSlider(
+                        label = tr("亮度", "Brightness", "明るさ", "밝기", "亮度"),
+                        value = effects.brightness,
+                        range = -1f..1f,
+                        valueText = signedPercent(effects.brightness),
+                    ) { onChange(effects.custom().copy(brightness = it)) }
+                    PictureSlider(
+                        label = tr("对比度", "Contrast", "コントラスト", "대비", "對比度"),
+                        value = effects.contrast,
+                        range = -1f..1f,
+                        valueText = signedPercent(effects.contrast),
+                    ) { onChange(effects.custom().copy(contrast = it)) }
+                    PictureSlider(
+                        label = tr("饱和度", "Saturation", "彩度", "채도", "飽和度"),
+                        value = effects.saturation,
+                        range = -1f..1f,
+                        valueText = signedPercent(effects.saturation),
+                    ) { onChange(effects.custom().copy(saturation = it)) }
+                    PictureSlider(
+                        label = tr("伽马", "Gamma", "ガンマ", "감마", "伽馬"),
+                        value = effects.gamma,
+                        range = -1f..1f,
+                        valueText = signedPercent(effects.gamma),
+                    ) { onChange(effects.custom().copy(gamma = it)) }
+                    PictureSlider(
+                        label = tr("色相", "Hue", "色相", "색조", "色相"),
+                        value = effects.hue,
+                        range = -1f..1f,
+                        valueText = signedPercent(effects.hue),
+                    ) { onChange(effects.custom().copy(hue = it)) }
+                    Text(
+                        text = tr("风格", "Style", "スタイル", "스타일", "風格"),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    PictureSlider(
+                        label = tr("色温", "Temperature", "色温度", "색온도", "色溫"),
+                        value = effects.temperature,
+                        range = -1f..1f,
+                        valueText = signedPercent(effects.temperature),
+                    ) { onChange(effects.custom().copy(temperature = it)) }
+                    PictureSlider(
+                        label = tr("色调", "Tint", "色合い", "색조", "色調"),
+                        value = effects.tint,
+                        range = -1f..1f,
+                        valueText = signedPercent(effects.tint),
+                    ) { onChange(effects.custom().copy(tint = it)) }
+                    PictureSlider(
+                        label = tr("自然饱和度", "Vibrance", "自然な彩度", "자연 채도", "自然飽和度"),
+                        value = effects.vibrance,
+                        range = -1f..1f,
+                        valueText = signedPercent(effects.vibrance),
+                    ) { onChange(effects.custom().copy(vibrance = it)) }
+                    PictureSlider(
+                        label = tr("阴影提亮", "Lift", "シャドウリフト", "섀도 리프트", "陰影提亮"),
+                        value = effects.lift,
+                        range = -1f..1f,
+                        valueText = signedPercent(effects.lift),
+                    ) { onChange(effects.custom().copy(lift = it)) }
+                    PictureSlider(
+                        label = tr("高光增益", "Gain", "ハイライトゲイン", "하이라이트 게인", "高光增益"),
+                        value = effects.gain,
+                        range = -1f..1f,
+                        valueText = signedPercent(effects.gain),
+                    ) { onChange(effects.custom().copy(gain = it)) }
+                    PictureSlider(
+                        label = tr("暗角", "Vignette", "周辺減光", "비네트", "暗角"),
+                        value = effects.vignette,
+                        range = 0f..1f,
+                        valueText = percent(effects.vignette),
+                    ) { onChange(effects.custom().copy(vignette = it)) }
+                    PictureSlider(
+                        label = tr("颗粒", "Grain", "粒子", "그레인", "顆粒"),
+                        value = effects.grain,
+                        range = 0f..1f,
+                        valueText = percent(effects.grain),
+                    ) { onChange(effects.custom().copy(grain = it)) }
+                    PictureSlider(
+                        label = tr("锐化", "Sharpen", "シャープ", "선명도", "銳化"),
+                        value = effects.sharpen,
+                        range = 0f..1f,
+                        valueText = percent(effects.sharpen),
+                    ) { onChange(effects.custom().copy(sharpen = it)) }
+                }
+            }
         }
 
         if (section == PictureSection.Beauty) {
@@ -1267,31 +1421,46 @@ internal fun PicturePanel(
                         )
                     },
                 )
-                PictureSlider(
-                    label = tr("磨皮", "Smooth skin", "肌補正", "피부 보정", "磨皮"),
-                    value = effects.beauty.smooth,
-                    range = 0f..1f,
-                    valueText = percent(effects.beauty.smooth),
-                ) { onChange(effects.withBeauty(effects.beauty.copy(smooth = it))) }
-                PictureSlider(
-                    label = tr("美白", "Whiten", "美白", "미백", "美白"),
-                    value = effects.beauty.whiten,
-                    range = 0f..1f,
-                    valueText = percent(effects.beauty.whiten),
-                ) { onChange(effects.withBeauty(effects.beauty.copy(whiten = it))) }
-                PictureSlider(
-                    label = tr("红润", "Rosy", "血色", "홍조", "紅潤"),
-                    value = effects.beauty.rosy,
-                    range = 0f..1f,
-                    valueText = percent(effects.beauty.rosy),
-                ) { onChange(effects.withBeauty(effects.beauty.copy(rosy = it))) }
                 Spacer(Modifier.height(8.dp))
-                ChoiceGroup(
-                    options = BeautyQuality.entries,
-                    isSelected = { it == effects.beauty.quality },
-                    optionLabel = { it.label },
-                    onSelect = { onChange(effects.withBeauty(effects.beauty.copy(quality = it))) },
-                )
+                ToggleButton(
+                    checked = showBeautyAdvanced,
+                    onCheckedChange = { showBeautyAdvanced = it },
+                ) {
+                    Text(
+                        if (showBeautyAdvanced) {
+                            tr("收起高级", "Hide advanced", "詳細を閉じる", "고급 접기", "收合進階")
+                        } else {
+                            tr("高级", "Advanced", "詳細", "고급", "進階")
+                        },
+                    )
+                }
+                if (showBeautyAdvanced) {
+                    PictureSlider(
+                        label = tr("磨皮", "Smooth skin", "肌補正", "피부 보정", "磨皮"),
+                        value = effects.beauty.smooth,
+                        range = 0f..1f,
+                        valueText = percent(effects.beauty.smooth),
+                    ) { onChange(effects.withBeauty(effects.beauty.copy(smooth = it))) }
+                    PictureSlider(
+                        label = tr("美白", "Whiten", "美白", "미백", "美白"),
+                        value = effects.beauty.whiten,
+                        range = 0f..1f,
+                        valueText = percent(effects.beauty.whiten),
+                    ) { onChange(effects.withBeauty(effects.beauty.copy(whiten = it))) }
+                    PictureSlider(
+                        label = tr("红润", "Rosy", "血色", "홍조", "紅潤"),
+                        value = effects.beauty.rosy,
+                        range = 0f..1f,
+                        valueText = percent(effects.beauty.rosy),
+                    ) { onChange(effects.withBeauty(effects.beauty.copy(rosy = it))) }
+                    Spacer(Modifier.height(8.dp))
+                    ChoiceGroup(
+                        options = BeautyQuality.entries,
+                        isSelected = { it == effects.beauty.quality },
+                        optionLabel = { it.label },
+                        onSelect = { onChange(effects.withBeauty(effects.beauty.copy(quality = it))) },
+                    )
+                }
                 Text(
                     text = tr(
                         "HDR 片源会自动停用美颜；4K 建议用省电档",
@@ -1357,6 +1526,211 @@ internal fun PicturePanel(
             }
         }
     }
+}
+
+/**
+ * 风格画廊：用渐变卡把「看起来是什么感觉」先讲清楚，用户不需要理解每个参数。
+ * 真正的画面预览仍由播放器实时给出，卡片只做风格示意。
+ */
+@Composable
+private fun PresetGallery(
+    selected: GradePreset,
+    frameSnapshot: PlayerFrameSnapshot?,
+    onSelect: (GradePreset) -> Unit,
+) {
+    val platform = LocalPikoPlatform.current
+    val frameModel = remember(frameSnapshot?.imageUri, platform) {
+        frameSnapshot?.imageUri?.let(platform::resolveCoilModel)
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        GradePreset.entries.forEach { preset ->
+            val isSelected = preset == selected
+            val thumbnailFilter = remember(preset) { preset.thumbnailFilter() }
+            Column(
+                modifier = Modifier
+                    .width(76.dp)
+                    .clip(MaterialTheme.shapes.medium)
+                    .clickable { onSelect(preset) }
+                    .border(
+                        width = if (isSelected) 2.dp else 1.dp,
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant
+                        },
+                        shape = MaterialTheme.shapes.medium,
+                    )
+                    .padding(6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .clip(MaterialTheme.shapes.small)
+                        .background(preset.previewBrush()),
+                ) {
+                    if (frameModel != null) {
+                        AsyncImage(
+                            model = frameModel,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            colorFilter = thumbnailFilter,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(4.dp)
+                                .size(16.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = preset.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/** 用当前帧做底，叠加一层近似该风格的色彩矩阵；原片与自定义不加滤镜。 */
+private fun GradePreset.thumbnailFilter(): ColorFilter? {
+    val grade = when (this) {
+        GradePreset.Original, GradePreset.Custom -> return null
+        GradePreset.Natural -> ThumbnailGrade(saturation = 1.06f)
+        GradePreset.Vivid -> ThumbnailGrade(saturation = 1.32f)
+        GradePreset.Cinematic -> ThumbnailGrade(
+            saturation = 0.86f,
+            red = 0.98f,
+            blue = 1.08f,
+        )
+        GradePreset.Warm -> ThumbnailGrade(
+            saturation = 1.08f,
+            red = 1.10f,
+            green = 1.02f,
+            blue = 0.88f,
+        )
+        GradePreset.Cool -> ThumbnailGrade(
+            saturation = 1.02f,
+            red = 0.92f,
+            blue = 1.14f,
+        )
+        GradePreset.Vintage -> ThumbnailGrade(
+            saturation = 0.70f,
+            red = 1.10f,
+            green = 1.0f,
+            blue = 0.82f,
+        )
+        GradePreset.Mono -> ThumbnailGrade(saturation = 0f)
+    }
+    val matrix = grade.toColorMatrixArray().blendIdentity(VideoEffects.DEFAULT_PRESET_INTENSITY)
+    return ColorFilter.colorMatrix(ColorMatrix(matrix))
+}
+
+private data class ThumbnailGrade(
+    val saturation: Float = 1f,
+    val red: Float = 1f,
+    val green: Float = 1f,
+    val blue: Float = 1f,
+)
+
+private fun ThumbnailGrade.toColorMatrixArray(): FloatArray {
+    val lr = 0.2126f
+    val lg = 0.7152f
+    val lb = 0.0722f
+    val s = saturation
+    val sat = arrayOf(
+        floatArrayOf(lr * (1f - s) + s, lg * (1f - s), lb * (1f - s)),
+        floatArrayOf(lr * (1f - s), lg * (1f - s) + s, lb * (1f - s)),
+        floatArrayOf(lr * (1f - s), lg * (1f - s), lb * (1f - s) + s),
+    )
+    val scale = arrayOf(
+        floatArrayOf(red, 0f, 0f),
+        floatArrayOf(0f, green, 0f),
+        floatArrayOf(0f, 0f, blue),
+    )
+    val m = Array(3) { row ->
+        FloatArray(3) { column ->
+            scale[row][0] * sat[0][column] +
+                scale[row][1] * sat[1][column] +
+                scale[row][2] * sat[2][column]
+        }
+    }
+    return floatArrayOf(
+        m[0][0], m[0][1], m[0][2], 0f, 0f,
+        m[1][0], m[1][1], m[1][2], 0f, 0f,
+        m[2][0], m[2][1], m[2][2], 0f, 0f,
+        0f, 0f, 0f, 1f, 0f,
+    )
+}
+
+private fun FloatArray.blendIdentity(amount: Float): FloatArray {
+    val identity = floatArrayOf(
+        1f, 0f, 0f, 0f, 0f,
+        0f, 1f, 0f, 0f, 0f,
+        0f, 0f, 1f, 0f, 0f,
+        0f, 0f, 0f, 1f, 0f,
+    )
+    return FloatArray(size) { index ->
+        identity[index] + (this[index] - identity[index]) * amount
+    }
+}
+
+/** 面板里的小直方图：16 个亮度桶，让「推荐强度」不是黑盒数字。 */
+@Composable
+private fun LumaHistogram(stats: FrameLumaStats) {
+    val barColor = MaterialTheme.colorScheme.primary
+    val trackColor = MaterialTheme.colorScheme.surfaceVariant
+    Canvas(modifier = Modifier.fillMaxWidth().height(38.dp)) {
+        drawRoundRect(
+            color = trackColor.copy(alpha = 0.35f),
+            cornerRadius = CornerRadius(6.dp.toPx()),
+        )
+        val bins = stats.histogram
+        if (bins.isEmpty()) return@Canvas
+        val gap = 2.dp.toPx()
+        val barWidth = ((size.width - gap * (bins.size - 1)) / bins.size).coerceAtLeast(1f)
+        val innerHeight = (size.height - 4.dp.toPx()).coerceAtLeast(1f)
+        bins.forEachIndexed { index, value ->
+            val height = innerHeight * value.coerceIn(0f, 1f)
+            if (height <= 0f) return@forEachIndexed
+            drawRoundRect(
+                color = barColor.copy(alpha = 0.80f),
+                topLeft = Offset(index * (barWidth + gap), size.height - height - 2.dp.toPx()),
+                size = Size(barWidth, height),
+                cornerRadius = CornerRadius(2.dp.toPx()),
+            )
+        }
+    }
+}
+
+private fun GradePreset.previewBrush(): Brush = when (this) {
+    GradePreset.Original -> Brush.linearGradient(listOf(Color(0xFF5A5A5A), Color(0xFFB8B8B8)))
+    GradePreset.Natural -> Brush.linearGradient(listOf(Color(0xFFD8C6A8), Color(0xFF8FA9A0)))
+    GradePreset.Vivid -> Brush.linearGradient(
+        listOf(Color(0xFFFF6B57), Color(0xFF7B61FF), Color(0xFF3DDC97)),
+    )
+    GradePreset.Cinematic -> Brush.linearGradient(listOf(Color(0xFF0B3C4D), Color(0xFFE08A4B)))
+    GradePreset.Warm -> Brush.linearGradient(listOf(Color(0xFFFFC371), Color(0xFFD96B2B)))
+    GradePreset.Cool -> Brush.linearGradient(listOf(Color(0xFF3A6EA5), Color(0xFF8FD3E8)))
+    GradePreset.Vintage -> Brush.linearGradient(listOf(Color(0xFF8B6B4A), Color(0xFFD6C3A1)))
+    GradePreset.Mono -> Brush.linearGradient(listOf(Color(0xFF101010), Color(0xFFF0F0F0)))
+    GradePreset.Custom -> Brush.linearGradient(
+        listOf(Color(0xFF4F4F4F), Color(0xFF2E7D6E), Color(0xFFB26A3C)),
+    )
 }
 
 @Composable

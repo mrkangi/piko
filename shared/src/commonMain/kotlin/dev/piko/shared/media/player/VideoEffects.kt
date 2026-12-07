@@ -16,6 +16,8 @@ import kotlinx.serialization.json.Json
 data class VideoEffects(
     val enabled: Boolean = false,
     val preset: GradePreset = GradePreset.Original,
+    /** 当前预设的应用强度；拖动「强度」滑块时按它缩放预设参数。 */
+    val presetIntensity: Float = 1f,
     // Tier A：mpv 自带均衡器，UI 上显示为 -100..100
     val brightness: Float = 0f,
     val contrast: Float = 0f,
@@ -49,6 +51,7 @@ data class VideoEffects(
         grain = grain.safePositive(),
         sharpen = sharpen.safePositive(),
         beauty = beauty.normalized(),
+        presetIntensity = presetIntensity.safePositive(),
     )
 
     /** 总开关关闭时，所有参数都按中性值执行；保留参数本身，下次打开不用重调。 */
@@ -63,23 +66,61 @@ data class VideoEffects(
                 e.sharpen > 0f || e.beauty.active
         }
 
-    /** 选预设时同时展开该预设的参数；用户随后拖滑块会切到 [GradePreset.Custom]。 */
-    fun withPreset(preset: GradePreset): VideoEffects {
+    /**
+     * 选预设时按 [intensity] 展开该预设的参数；用户随后拖滑块会切到 [GradePreset.Custom]。
+     * 从「原片」切到某个风格时默认给 85%，避免一上来就过重。
+     */
+    fun withPreset(preset: GradePreset, intensity: Float? = null): VideoEffects {
         if (preset == GradePreset.Custom) return copy(preset = preset, enabled = true)
-        val base = preset.parameters
+        val strength = when {
+            preset == GradePreset.Original -> 0f
+            intensity != null -> intensity.safePositive()
+            this.preset == GradePreset.Original -> DEFAULT_PRESET_INTENSITY
+            else -> presetIntensity.safePositive()
+        }
+        val base = preset.parameters.scaledBy(strength)
         return base.copy(
             preset = preset,
-            enabled = preset != GradePreset.Original || beauty.active,
+            presetIntensity = strength,
+            enabled = strength > 0f || beauty.active,
             beauty = beauty,
             deband = deband,
         )
     }
 
+    /** 只调整当前风格的强度；自定义状态下不再按预设重算。 */
+    fun withPresetIntensity(intensity: Float): VideoEffects =
+        if (preset == GradePreset.Custom || preset == GradePreset.Original) {
+            this
+        } else {
+            withPreset(preset, intensity)
+        }
+
     /** 拖动任一滑块后调用：保留当前参数，只是不再属于某个预设。 */
     fun custom(): VideoEffects = copy(preset = GradePreset.Custom, enabled = true)
 
+    private fun VideoEffects.scaledBy(strength: Float): VideoEffects = copy(
+        presetIntensity = strength,
+        brightness = brightness * strength,
+        contrast = contrast * strength,
+        saturation = saturation * strength,
+        gamma = gamma * strength,
+        hue = hue * strength,
+        temperature = temperature * strength,
+        tint = tint * strength,
+        vibrance = vibrance * strength,
+        lift = lift * strength,
+        gain = gain * strength,
+        vignette = vignette * strength,
+        grain = grain * strength,
+        sharpen = sharpen * strength,
+    )
+
     companion object {
         val NEUTRAL = VideoEffects()
+        const val DEFAULT_PRESET_INTENSITY = 0.85f
+        /** A/B 分屏关闭。 */
+        const val SPLIT_OFF = 1f
     }
 }
 

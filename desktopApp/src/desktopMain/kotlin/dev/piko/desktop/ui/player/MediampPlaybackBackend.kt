@@ -14,8 +14,10 @@ import dev.piko.shared.media.player.BeautyQuality
 import dev.piko.shared.media.player.EffectsApplyQueue
 import dev.piko.shared.media.player.EffectsApplyRequest
 import dev.piko.shared.media.player.ExternalSubtitle
+import dev.piko.shared.media.player.FrameLumaStats
 import dev.piko.shared.media.player.MPV_SUBTITLE_LANGUAGES
 import dev.piko.shared.media.player.MediaTrack
+import dev.piko.shared.media.player.MpvEffectsShader
 import dev.piko.shared.media.player.MpvEffectsShaderSession
 import dev.piko.shared.media.player.MpvTrackSnapshot
 import dev.piko.shared.media.player.MpvVrShaderSession
@@ -24,6 +26,7 @@ import dev.piko.shared.media.player.PlaybackBackendEvent
 import dev.piko.shared.media.player.PlaybackBuffering
 import dev.piko.shared.media.player.PlaybackTarget
 import dev.piko.shared.media.player.PlayerAspectRatio
+import dev.piko.shared.media.player.PlayerFrameSnapshot
 import dev.piko.shared.media.player.VideoCropRegion
 import dev.piko.shared.media.player.VideoEffects
 import dev.piko.shared.media.player.VideoEffectsStatus
@@ -33,6 +36,7 @@ import dev.piko.shared.media.player.mpvSubtitleAddCommands
 import dev.piko.shared.media.player.mpvSubtitleSelectCommand
 import dev.piko.shared.media.player.readMpvTracks
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -42,7 +46,9 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.openani.mediamp.MediampPlayer
 import org.openani.mediamp.PlaybackEvent
 import org.openani.mediamp.features.AspectRatioMode
@@ -64,6 +70,8 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.math.ceil
+import javax.imageio.ImageIO
+import kotlin.coroutines.resume
 
 /**
  * MediaMP（mpv 后端）到共用播放接口的转接。
@@ -126,6 +134,7 @@ internal class MediampPlaybackBackend(
     private var fxQuality: BeautyQuality? = null
     private var fxPassSize: Pair<Int, Int>? = null
     @Volatile private var hdrVideo = false
+    @Volatile private var lastFrameFile: File? = null
     private val shaderChainLock = Any()
 
     // 预览播放器按实测码率调整解复用缓存，见 PlaybackBuffering
@@ -588,11 +597,76 @@ internal class MediampPlaybackBackend(
         effectsApplyQueue.submit(next)
     }
 
+    override fun setEffectsSplit(position: Float?) {
+        if (closing || !supportsVideoEffects) return
+        val next = position?.takeIf { it.isFinite() }
+            ?.coerceIn(MpvEffectsShader.SPLIT_MIN, MpvEffectsShader.SPLIT_MAX)
+            ?: VideoEffects.SPLIT_OFF
+        if (next == effectsApplyQueue.split) return
+        effectsApplyQueue.submit(currentVideoEffects, split = next)
+    }
+
+    override suspend fun captureFrame(maxWidth: Int): PlayerFrameSnapshot? {
+        if (closing || !supportsVideoEffects) return null
+        val handle = mpv ?: return null
+        val dir = PikoHome.root.resolve("cache/frame-previews").toFile().apply { mkdirs() }
+        if (!dir.isDirectory) return null
+        cleanupFrameFiles(dir)
+        val file = File(dir, "piko_frame_${System.nanoTime()}.png")
+        val captured = withTimeoutOrNull(2_000) {
+            suspendCancellableCoroutine { continuation ->
+                runCatching {
+                    effectCalls.execute {
+                        val ok = runCatching {
+                            val oldSw = runCatching { handle.getPropertyString("screenshot-sw") }.getOrNull()
+                            val oldFormat = runCatching { handle.getPropertyString("screenshot-format") }.getOrNull()
+                            runCatching { handle.setPropertyString("screenshot-sw", "yes") }
+                            runCatching { handle.setPropertyString("screenshot-format", "png") }
+                            try {
+                                // video 模式不带字幕与 OSD；screenshot-sw=yes 不带用户着色器，拿到的是原片。
+                                handle.command("no-osd", "screenshot-to-file", file.absolutePath, "video")
+                            } finally {
+                                runCatching { handle.setPropertyString("screenshot-sw", oldSw ?: "no") }
+                                runCatching { handle.setPropertyString("screenshot-format", oldFormat ?: "jpg") }
+                            }
+                            true
+                        }.getOrDefault(false)
+                        if (continuation.isActive) continuation.resume(ok)
+                    }
+                }.onFailure {
+                    if (continuation.isActive) continuation.resume(false)
+                }
+            }
+        } ?: false
+        if (!captured) {
+            file.delete()
+            return null
+        }
+        return withContext(Dispatchers.IO) {
+            var waited = 0
+            while (file.length() <= 0L && waited < 40) {
+                delay(15)
+                waited++
+            }
+            val snapshot = if (file.length() > 0L) frameSnapshotOf(file, maxWidth) else null
+            if (snapshot != null) {
+                val previous = lastFrameFile
+                lastFrameFile = file
+                if (previous != null && previous != file) previous.delete()
+            } else {
+                file.delete()
+            }
+            snapshot
+        }
+    }
+
     /** 只在 effectCalls 线程上调用。 */
     private fun applyEffectsRequest(request: EffectsApplyRequest) {
         if (closing) return
         val handle = mpv ?: return
         val base = request.effects.effective()
+        val split = request.split.coerceIn(0f, 1f)
+        val splitActive = split < VideoEffects.SPLIT_OFF - 1e-4f
         if (request.refreshOutput) {
             val gamma = runCatching { handle.getPropertyString("video-params/gamma") }.getOrNull()
             hdrVideo = gamma == "pq" || gamma == "hlg"
@@ -602,16 +676,23 @@ internal class MediampPlaybackBackend(
         } else {
             base
         }
-        applyEqualizer(handle, effects)
+        // 分屏时均衡器清零，基础调色改由着色器执行，否则左侧原片也会被均衡器影响。
+        applyEqualizer(handle, effects, bypass = splitActive)
         handle.setPropertyString("deband", if (effects.deband) "yes" else "no")
         val session = effectShaderSession
-        if (!effects.needsShader || session?.isAvailable != true) {
+        if ((!effects.needsShader && !splitActive) || session?.isAvailable != true) {
             effectsStatus = VideoEffectsStatus.Off
             removeFxShader(handle)
             return
         }
         val pass = refreshFxPassSize(handle, effects)
-        val path = session.write(effects, pass?.first, pass?.second, uniformParams = false) ?: return
+        val path = session.write(
+            effects,
+            pass?.first,
+            pass?.second,
+            uniformParams = false,
+            split = split,
+        ) ?: return
         fxShaderLoaded = true
         fxBeautyLoaded = effects.beauty.active
         fxQuality = effects.beauty.quality
@@ -621,16 +702,17 @@ internal class MediampPlaybackBackend(
         PikoLog.d(
             "Player",
             "画面效果：纹理，pass=" + (pass?.let { "${it.first}x${it.second}" } ?: "source") +
-                "，美颜=${effects.beauty.active}",
+                "，美颜=${effects.beauty.active}，分屏=$split",
         )
     }
 
-    private fun applyEqualizer(handle: MPVHandle, effects: VideoEffects) {
-        handle.setPropertyString("brightness", (effects.brightness * 100.0).toString())
-        handle.setPropertyString("contrast", (effects.contrast * 100.0).toString())
-        handle.setPropertyString("saturation", (effects.saturation * 100.0).toString())
-        handle.setPropertyString("gamma", (effects.gamma * 100.0).toString())
-        handle.setPropertyString("hue", (effects.hue * 100.0).toString())
+    private fun applyEqualizer(handle: MPVHandle, effects: VideoEffects, bypass: Boolean) {
+        val scale = if (bypass) 0.0 else 1.0
+        handle.setPropertyString("brightness", (effects.brightness * 100.0 * scale).toString())
+        handle.setPropertyString("contrast", (effects.contrast * 100.0 * scale).toString())
+        handle.setPropertyString("saturation", (effects.saturation * 100.0 * scale).toString())
+        handle.setPropertyString("gamma", (effects.gamma * 100.0 * scale).toString())
+        handle.setPropertyString("hue", (effects.hue * 100.0 * scale).toString())
     }
 
     private fun refreshFxPassSize(handle: MPVHandle, effects: VideoEffects): Pair<Int, Int>? {
@@ -745,6 +827,59 @@ internal class MediampPlaybackBackend(
         handle.setPropertyString("video-pan-x", "0.0")
         handle.setPropertyString("video-pan-y", "0.0")
     }
+
+    private fun cleanupFrameFiles(dir: File) {
+        runCatching {
+            val cutoff = System.currentTimeMillis() - FRAME_FILE_MAX_AGE_MILLIS
+            dir.listFiles { file ->
+                file.isFile && file.name.startsWith(FRAME_FILE_PREFIX) && file.lastModified() < cutoff
+            }?.forEach { it.delete() }
+        }
+    }
+
+    /** 在 IO 线程上把截图解成小样本并计算亮度直方图；保留 PNG 文件供 Coil 直接加载。 */
+    private fun frameSnapshotOf(file: File, maxWidth: Int): PlayerFrameSnapshot? {
+        val image = readSampledImage(file, maxWidth) ?: return null
+        val stepX = maxOf(1, image.width / FRAME_SAMPLE_SIDE)
+        val stepY = maxOf(1, image.height / FRAME_SAMPLE_SIDE)
+        val values = ArrayList<Float>((image.width / stepX + 1) * (image.height / stepY + 1))
+        var y = 0
+        while (y < image.height) {
+            var x = 0
+            while (x < image.width) {
+                val pixel = image.getRGB(x, y)
+                values.add(
+                    0.2126f * ((pixel shr 16 and 0xFF) / 255f) +
+                        0.7152f * ((pixel shr 8 and 0xFF) / 255f) +
+                        0.0722f * ((pixel and 0xFF) / 255f),
+                )
+                x += stepX
+            }
+            y += stepY
+        }
+        val stats = FrameLumaStats.fromLuma(values.toFloatArray()) ?: return null
+        return PlayerFrameSnapshot(imageUri = file.absolutePath, stats = stats)
+    }
+
+    private fun readSampledImage(file: File, maxWidth: Int) = runCatching {
+        ImageIO.createImageInputStream(file)?.use { input ->
+            val readers = ImageIO.getImageReaders(input)
+            if (!readers.hasNext()) return@use null
+            val reader = readers.next()
+            try {
+                reader.input = input
+                val width = reader.getWidth(0)
+                val height = reader.getHeight(0)
+                val target = maxWidth.coerceAtLeast(96)
+                val sample = maxOf(1, maxOf(width, height) / (target * 2))
+                val param = reader.defaultReadParam
+                param.setSourceSubsampling(sample, sample, 0, 0)
+                reader.read(0, param)
+            } finally {
+                reader.dispose()
+            }
+        }
+    }.getOrNull()
 }
 
 private fun AspectRatioMode.toShared(): PlayerAspectRatio = when (this) {
@@ -783,6 +918,9 @@ private const val PREVIEW_CACHE_SECONDS = 8
 private const val PREVIEW_PROBE_BYTES = 1024 * 1024
 private const val PREVIEW_ANALYZE_SECONDS = 1
 private const val EFFECT_CALL_IDLE_SECONDS = 5L
+private const val FRAME_FILE_PREFIX = "piko_frame_"
+private const val FRAME_FILE_MAX_AGE_MILLIS = 24L * 60L * 60L * 1000L
+private const val FRAME_SAMPLE_SIDE = 96
 
 /** VR 着色器按屏幕的 1.25 倍渲染再缩回：略有超采样，像素量仍远小于 8K 源。 */
 private const val VR_PASS_SCALE = 1.25f

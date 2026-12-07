@@ -149,6 +149,20 @@ interface PlaybackBackend {
      */
     fun setVideoEffects(effects: VideoEffects) = Unit
 
+    /**
+     * 截取当前原片帧，供预设缩略图与直方图推荐使用。[maxWidth] 是解码端的建议上限，
+     * 后端可以按视频原尺寸截图后再降采样。不支持截帧的后端返回 null。
+     *
+     * 截图强制走软件路径且不带用户着色器、字幕与 OSD，得到的是「原片」而不是当前效果。
+     */
+    suspend fun captureFrame(maxWidth: Int = 480): PlayerFrameSnapshot? = null
+
+    /**
+     * A/B 分屏界线（0..1）。左侧显示原片，右侧显示当前效果；null 或 1 关闭分屏。
+     * 只更新着色器参数，不重建播放器；未开启效果或后端不支持时忽略。
+     */
+    fun setEffectsSplit(position: Float?) = Unit
+
     fun stop()
 
     /**

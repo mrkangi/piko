@@ -19,9 +19,20 @@ import kotlin.math.roundToInt
 object MpvEffectsShader {
     const val FILE_PREFIX = "piko_fx_"
     const val FILE_SUFFIX = ".glsl"
+    /** 分屏位置 1 表示不分割；界面用 0.05..0.95 表达可见的 A/B 分界。 */
+    const val SPLIT_OFF = 1f
+    const val SPLIT_MIN = 0.05f
+    const val SPLIT_MAX = 0.95f
 
     private const val TEXTURE_NAME = "PIKO_FX_PARAMS"
     private const val TEXTURE_WIDTH = 16
+
+    private data class ShaderInput(
+        val effects: VideoEffects,
+        val split: Float,
+    ) {
+        val splitActive: Boolean get() = split < SPLIT_OFF - 1e-4f
+    }
 
     /** 参数按固定顺序编码；着色器解码顺序与此完全一致。 */
     private data class ParamSpec(
@@ -29,24 +40,42 @@ object MpvEffectsShader {
         val min: Float,
         val max: Float,
         val desc: String,
-        val value: (VideoEffects) -> Float,
+        val value: (ShaderInput) -> Float,
     )
 
     private val params = listOf(
-        ParamSpec("piko_temperature", -1f, 1f, "White balance temperature") { it.temperature },
-        ParamSpec("piko_tint", -1f, 1f, "White balance tint") { it.tint },
-        ParamSpec("piko_vibrance", -1f, 1f, "Vibrance") { it.vibrance },
-        ParamSpec("piko_lift", -1f, 1f, "Shadow lift") { it.lift },
-        ParamSpec("piko_gain", -1f, 1f, "Highlight gain") { it.gain },
-        ParamSpec("piko_vignette", 0f, 1f, "Vignette") { it.vignette },
-        ParamSpec("piko_grain", 0f, 1f, "Film grain") { it.grain },
-        ParamSpec("piko_sharpen", 0f, 1f, "Sharpen") { it.sharpen },
-        ParamSpec("piko_beauty_smooth", 0f, 1f, "Skin smoothing") { it.beauty.smooth },
-        ParamSpec("piko_beauty_whiten", 0f, 1f, "Skin whitening") { it.beauty.whiten },
-        ParamSpec("piko_beauty_rosy", 0f, 1f, "Skin rosy") { it.beauty.rosy },
+        ParamSpec("piko_temperature", -1f, 1f, "White balance temperature") { it.effects.temperature },
+        ParamSpec("piko_tint", -1f, 1f, "White balance tint") { it.effects.tint },
+        ParamSpec("piko_vibrance", -1f, 1f, "Vibrance") { it.effects.vibrance },
+        ParamSpec("piko_lift", -1f, 1f, "Shadow lift") { it.effects.lift },
+        ParamSpec("piko_gain", -1f, 1f, "Highlight gain") { it.effects.gain },
+        ParamSpec("piko_vignette", 0f, 1f, "Vignette") { it.effects.vignette },
+        ParamSpec("piko_grain", 0f, 1f, "Film grain") { it.effects.grain },
+        ParamSpec("piko_sharpen", 0f, 1f, "Sharpen") { it.effects.sharpen },
+        ParamSpec("piko_beauty_smooth", 0f, 1f, "Skin smoothing") { it.effects.beauty.smooth },
+        ParamSpec("piko_beauty_whiten", 0f, 1f, "Skin whitening") { it.effects.beauty.whiten },
+        ParamSpec("piko_beauty_rosy", 0f, 1f, "Skin rosy") { it.effects.beauty.rosy },
+        // 分屏时 mpv 的均衡器会被清零，基础调色改由着色器执行；不分屏时这些参数恒为 0，
+        // 避免和 mpv 自带的 brightness/contrast/saturation/gamma/hue 叠加。
+        ParamSpec("piko_brightness", -1f, 1f, "Brightness when comparing") {
+            if (it.splitActive) it.effects.brightness else 0f
+        },
+        ParamSpec("piko_contrast", -1f, 1f, "Contrast when comparing") {
+            if (it.splitActive) it.effects.contrast else 0f
+        },
+        ParamSpec("piko_saturation", -1f, 1f, "Saturation when comparing") {
+            if (it.splitActive) it.effects.saturation else 0f
+        },
+        ParamSpec("piko_gamma", -1f, 1f, "Gamma when comparing") {
+            if (it.splitActive) it.effects.gamma else 0f
+        },
+        ParamSpec("piko_hue", -1f, 1f, "Hue when comparing") {
+            if (it.splitActive) it.effects.hue else 0f
+        },
+        ParamSpec("piko_split", 0f, 1f, "A/B split position") { it.split },
     )
 
-    /** 参数纹理只用到前 6 个 texel（每个 texel 装两个 16-bit 参数）。 */
+    /** 参数纹理只用到前 9 个 texel（每个 texel 装两个 16-bit 参数）。 */
     private val usedTexels = (params.size + 1) / 2
 
     /**
@@ -60,20 +89,21 @@ object MpvEffectsShader {
         passWidth: Int? = null,
         passHeight: Int? = null,
         uniformParams: Boolean,
+        split: Float = SPLIT_OFF,
     ): String {
-        val state = effects.effective()
-        val beauty = state.beauty.active
+        val input = ShaderInput(effects.effective(), split.coerceIn(0f, 1f))
+        val beauty = input.effects.beauty.active
         return buildString(8192) {
             if (uniformParams) {
-                append(paramDeclarations(state))
+                append(paramDeclarations(input))
                 append("\n")
                 append("void piko_load_params() {}\n\n")
             } else {
-                append(textureBlock(effects))
+                append(textureBlock(input))
                 append("\n")
                 append(paramGlobals())
                 append("\n")
-                append(textureDecode(state))
+                append(textureDecode())
                 append("\n")
             }
             append(helpers(passWidth))
@@ -86,20 +116,24 @@ object MpvEffectsShader {
      * `glsl-shader-opts` 的值。[shaderName] 非空时加 `<shaderName>/` 前缀，
      * 避免同一串参数被下发给另一份着色器。
      */
-    fun shaderOptsOf(effects: VideoEffects, shaderName: String? = null): String {
-        val state = effects.effective()
+    fun shaderOptsOf(
+        effects: VideoEffects,
+        shaderName: String? = null,
+        split: Float = SPLIT_OFF,
+    ): String {
+        val input = ShaderInput(effects.effective(), split.coerceIn(0f, 1f))
         val prefix = shaderName?.let { "$it/" } ?: ""
         return params.joinToString(",") { spec ->
-            "${prefix}${spec.name}=${format(spec.value(state))}"
+            "${prefix}${spec.name}=${format(spec.value(input))}"
         }
     }
 
     /** 把参数编码成 `16x1 rgba8` 的 64 字节（128 个十六进制字符）。 */
-    fun encodeParamsHex(effects: VideoEffects): String {
-        val state = effects.effective()
+    fun encodeParamsHex(effects: VideoEffects, split: Float = SPLIT_OFF): String {
+        val input = ShaderInput(effects.effective(), split.coerceIn(0f, 1f))
         val bytes = ByteArray(TEXTURE_WIDTH * 4)
         params.forEachIndexed { index, spec ->
-            val packed = packU16(spec.value(state), spec.min, spec.max)
+            val packed = packU16(spec.value(input), spec.min, spec.max)
             val offset = index * 2
             bytes[offset] = (packed ushr 8).toByte()
             bytes[offset + 1] = packed.toByte()
@@ -107,31 +141,31 @@ object MpvEffectsShader {
         return bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
     }
 
-    private fun paramDeclarations(effects: VideoEffects): String = buildString {
+    private fun paramDeclarations(input: ShaderInput): String = buildString {
         params.forEach { spec ->
             append("//!PARAM ").append(spec.name).append('\n')
             append("//!DESC ").append(spec.desc).append('\n')
             append("//!TYPE float\n")
             append("//!MINIMUM ").append(format(spec.min)).append('\n')
             append("//!MAXIMUM ").append(format(spec.max)).append('\n')
-            append(format(spec.value(effects))).append("\n\n")
+            append(format(spec.value(input))).append("\n\n")
         }
     }
 
-    private fun textureBlock(effects: VideoEffects): String = buildString {
+    private fun textureBlock(input: ShaderInput): String = buildString {
         append("//!TEXTURE ").append(TEXTURE_NAME).append('\n')
         append("//!SIZE ").append(TEXTURE_WIDTH).append(" 1\n")
         append("//!FORMAT rgba8\n")
         append("//!FILTER NEAREST\n")
         append("//!BORDER CLAMP\n")
-        append(encodeParamsHex(effects)).append("\n")
+        append(encodeParamsHex(input.effects, input.split)).append("\n")
     }
 
     private fun paramGlobals(): String = buildString {
         params.forEach { append("float ").append(it.name).append(";\n") }
     }
 
-    private fun textureDecode(effects: VideoEffects): String = buildString {
+    private fun textureDecode(): String = buildString {
         append(
             """
             float piko_decode_u16(float hi, float lo, float min_v, float max_v) {
@@ -163,6 +197,13 @@ object MpvEffectsShader {
 
         float piko_luma(vec3 c) {
             return dot(c, vec3(0.299, 0.587, 0.114));
+        }
+
+        vec3 piko_hue_rotate(vec3 c, float angle) {
+            vec3 axis = vec3(0.57735027);
+            float cos_a = cos(angle);
+            float sin_a = sin(angle);
+            return c * cos_a + cross(axis, c) * sin_a + axis * dot(axis, c) * (1.0 - cos_a);
         }
 
         float piko_soft_window(float x, float lo, float hi, float band) {
@@ -214,6 +255,12 @@ object MpvEffectsShader {
                 vec4 src = HOOKED_tex(HOOKED_pos);
                 vec3 c0 = src.rgb;
                 vec3 c = c0;
+
+                c += piko_brightness * 0.25;
+                c = (c - 0.5) * (1.0 + piko_contrast) + 0.5;
+                c = mix(vec3(piko_luma(c)), c, clamp(1.0 + piko_saturation, 0.0, 2.0));
+                c = pow(max(c, vec3(0.0)), vec3(1.0 / clamp(1.0 + piko_gamma, 0.5, 2.0)));
+                c = piko_hue_rotate(c, piko_hue * 3.14159265);
             """.trimIndent(),
         )
         append('\n')
@@ -272,7 +319,17 @@ object MpvEffectsShader {
                 )) * 43758.5453);
                 c += (noise - 0.5) * piko_grain * 0.15;
 
-                return vec4(clamp(c, 0.0, 1.0), src.a);
+                vec3 graded = clamp(c, 0.0, 1.0);
+                if (piko_split >= 0.999) {
+                    return vec4(graded, src.a);
+                }
+                float feather = 0.004;
+                float original_mask = 1.0 - smoothstep(
+                    piko_split - feather,
+                    piko_split + feather,
+                    HOOKED_pos.x
+                );
+                return vec4(mix(graded, clamp(c0, 0.0, 1.0), original_mask), src.a);
             }
             """.trimIndent(),
         )
@@ -319,11 +376,12 @@ class MpvEffectsShaderSession(private val dir: File) {
         passWidth: Int?,
         passHeight: Int?,
         uniformParams: Boolean,
+        split: Float = MpvEffectsShader.SPLIT_OFF,
     ): String? {
         if (!isAvailable) return null
         val nextSeq = ++sequence
         val file = File(dir, "${MpvEffectsShader.FILE_PREFIX}${nextSeq}${MpvEffectsShader.FILE_SUFFIX}")
-        val source = MpvEffectsShader.shaderSourceOf(effects, passWidth, passHeight, uniformParams)
+        val source = MpvEffectsShader.shaderSourceOf(effects, passWidth, passHeight, uniformParams, split)
         runCatching { file.writeText(source) }.onFailure { return null }
         recentFiles.addLast(file)
         while (recentFiles.size > RETAINED_FILES) {

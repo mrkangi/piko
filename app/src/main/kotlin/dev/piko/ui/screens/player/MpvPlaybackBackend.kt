@@ -3,6 +3,8 @@ package dev.piko.ui.screens.player
 import dev.piko.shared.i18n.tr
 
 import android.content.Context
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.net.Uri
 import android.view.Surface
 import androidx.compose.runtime.getValue
@@ -19,6 +21,7 @@ import dev.piko.shared.media.player.BeautyQuality
 import dev.piko.shared.media.player.EffectsApplyQueue
 import dev.piko.shared.media.player.EffectsApplyRequest
 import dev.piko.shared.media.player.ExternalSubtitle
+import dev.piko.shared.media.player.FrameLumaStats
 import dev.piko.shared.media.player.MPV_SUBTITLE_LANGUAGES
 import dev.piko.shared.media.player.MediaTrack
 import dev.piko.shared.media.player.MpvEffectsShader
@@ -30,6 +33,7 @@ import dev.piko.shared.media.player.PlaybackBackendEvent
 import dev.piko.shared.media.player.PlaybackBuffering
 import dev.piko.shared.media.player.PlaybackTarget
 import dev.piko.shared.media.player.PlayerAspectRatio
+import dev.piko.shared.media.player.PlayerFrameSnapshot
 import dev.piko.shared.media.player.VideoDecodeMode
 import dev.piko.shared.media.player.VideoCropRegion
 import dev.piko.shared.media.player.VideoEffects
@@ -40,10 +44,14 @@ import dev.piko.shared.media.player.mpvSubtitleSelectCommand
 import dev.piko.shared.media.player.readMpvTracks
 import kotlin.math.ln
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
@@ -51,6 +59,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.coroutines.resume
 
 /**
  * libmpv 的播放后端。
@@ -144,9 +153,11 @@ internal class MpvPlaybackBackend(
     private var fxQuality: BeautyQuality? = null
     private var fxPassSize: Pair<Int, Int>? = null
     private var fxPassInitialized = false
+    private var fxSplit = VideoEffects.SPLIT_OFF
     @Volatile private var fxVoRequested = false
     @Volatile private var hdrVideo = false
     @Volatile private var fxUniformUnavailable = false
+    @Volatile private var lastFrameFile: File? = null
     private val effectsApplyQueue = EffectsApplyQueue(
         execute = { task -> onMpv(task) },
         stopped = { released || destroyed },
@@ -502,6 +513,64 @@ internal class MpvPlaybackBackend(
         effectsApplyQueue.submit(next)
     }
 
+    override fun setEffectsSplit(position: Float?) {
+        if (!supportsVideoEffects || released) return
+        val next = position?.takeIf { it.isFinite() }?.coerceIn(MpvEffectsShader.SPLIT_MIN, MpvEffectsShader.SPLIT_MAX)
+            ?: VideoEffects.SPLIT_OFF
+        if (next == effectsApplyQueue.split) return
+        effectsApplyQueue.submit(currentVideoEffects, split = next)
+    }
+
+    override suspend fun captureFrame(maxWidth: Int): PlayerFrameSnapshot? {
+        if (!supportsVideoEffects || released) return null
+        val dir = File(context.cacheDir, "frame-previews").apply { mkdirs() }
+        if (!dir.isDirectory) return null
+        cleanupFrameFiles(dir)
+        val file = File(dir, "piko_frame_${System.nanoTime()}.png")
+        val captured = withTimeoutOrNull(2_000) {
+            suspendCancellableCoroutine { continuation ->
+                onMpv {
+                    val ok = runCatching {
+                        val oldSw = runCatching { mpv.getPropertyString("screenshot-sw") }.getOrNull()
+                        val oldFormat = runCatching { mpv.getPropertyString("screenshot-format") }.getOrNull()
+                        runCatching { mpv.setPropertyString("screenshot-sw", "yes") }
+                        runCatching { mpv.setPropertyString("screenshot-format", "png") }
+                        try {
+                            // video 模式不带字幕与 OSD；screenshot-sw=yes 不带用户着色器，拿到的是原片。
+                            mpv.command(arrayOf("no-osd", "screenshot-to-file", file.absolutePath, "video"))
+                        } finally {
+                            runCatching { mpv.setPropertyString("screenshot-sw", oldSw ?: "no") }
+                            runCatching { mpv.setPropertyString("screenshot-format", oldFormat ?: "jpg") }
+                        }
+                        true
+                    }.getOrDefault(false)
+                    if (continuation.isActive) continuation.resume(ok)
+                }
+            }
+        } ?: false
+        if (!captured) {
+            file.delete()
+            return null
+        }
+        return withContext(Dispatchers.IO) {
+            // 个别平台截图命令是异步的，文件晚几十毫秒才落盘。
+            var waited = 0
+            while (file.length() <= 0L && waited < 40) {
+                delay(15)
+                waited++
+            }
+            val snapshot = if (file.length() > 0L) frameSnapshotOf(file, maxWidth) else null
+            if (snapshot != null) {
+                val previous = lastFrameFile
+                lastFrameFile = file
+                if (previous != null && previous != file) previous.delete()
+            } else {
+                file.delete()
+            }
+            snapshot
+        }
+    }
+
     /** 只在 mpv-calls 线程上调用。 */
     private fun applyVrRequest(request: VrApplyRequest) {
         if (destroyed || released) return
@@ -597,6 +666,7 @@ internal class MpvPlaybackBackend(
                     MpvEffectsShader.shaderOptsOf(
                         currentVideoEffects,
                         fxPath?.let { File(it).nameWithoutExtension },
+                        fxSplit,
                     ),
                 )
             }
@@ -612,6 +682,9 @@ internal class MpvPlaybackBackend(
     private fun applyEffectsRequest(request: EffectsApplyRequest) {
         if (destroyed || released) return
         val base = request.effects.effective()
+        val split = request.split.coerceIn(0f, 1f)
+        val splitActive = split < VideoEffects.SPLIT_OFF - 1e-4f
+        fxSplit = split
         if (request.refreshOutput) {
             val gamma = runCatching { mpv.getPropertyString("video-params/gamma") }.getOrNull()
             hdrVideo = gamma == "pq" || gamma == "hlg"
@@ -622,10 +695,11 @@ internal class MpvPlaybackBackend(
         } else {
             base
         }
-        applyEqualizer(effects)
+        // 分屏时均衡器必须清零，否则左右两侧都会被它影响；基础调色改由着色器执行。
+        applyEqualizer(effects, bypass = splitActive)
         applyDeband(effects)
         val session = effectShaderSession
-        val wantShader = effects.needsShader && session?.isAvailable == true
+        val wantShader = (effects.needsShader || splitActive) && session?.isAvailable == true
         if (!wantShader) {
             effectsStatus = VideoEffectsStatus.Off
             removeFxShader()
@@ -663,7 +737,13 @@ internal class MpvPlaybackBackend(
             return
         }
         val pass = refreshFxPassSize(effects)
-        val path = session.write(effects, pass?.first, pass?.second, transport == FxTransport.Params) ?: return
+        val path = session.write(
+            effects,
+            pass?.first,
+            pass?.second,
+            transport == FxTransport.Params,
+            split,
+        ) ?: return
         fxTransport = transport
         fxBeautyLoaded = beauty
         fxQuality = quality
@@ -679,16 +759,17 @@ internal class MpvPlaybackBackend(
         PikoLog.d(
             "Player",
             "画面效果：${transport.name.lowercase(Locale.ROOT)}，pass=" +
-                (pass?.let { "${it.first}x${it.second}" } ?: "source") + "，美颜=$beauty",
+                (pass?.let { "${it.first}x${it.second}" } ?: "source") + "，美颜=$beauty，分屏=$split",
         )
     }
 
-    private fun applyEqualizer(effects: VideoEffects) {
-        mpv.setPropertyDouble("brightness", effects.brightness * 100.0)
-        mpv.setPropertyDouble("contrast", effects.contrast * 100.0)
-        mpv.setPropertyDouble("saturation", effects.saturation * 100.0)
-        mpv.setPropertyDouble("gamma", effects.gamma * 100.0)
-        mpv.setPropertyDouble("hue", effects.hue * 100.0)
+    private fun applyEqualizer(effects: VideoEffects, bypass: Boolean) {
+        val scale = if (bypass) 0f else 1f
+        mpv.setPropertyDouble("brightness", effects.brightness * 100.0 * scale)
+        mpv.setPropertyDouble("contrast", effects.contrast * 100.0 * scale)
+        mpv.setPropertyDouble("saturation", effects.saturation * 100.0 * scale)
+        mpv.setPropertyDouble("gamma", effects.gamma * 100.0 * scale)
+        mpv.setPropertyDouble("hue", effects.hue * 100.0 * scale)
     }
 
     private fun applyDeband(effects: VideoEffects) {
@@ -955,7 +1036,7 @@ internal class MpvPlaybackBackend(
                 needsPausedRedrawOnResize = true
             }
             if (currentVrMode.enabled) vrApplyQueue.submit(currentVrMode, refreshOutput = true)
-            if (currentVideoEffects.effective().needsShader) {
+            if (currentVideoEffects.effective().needsShader || effectsApplyQueue.split < VideoEffects.SPLIT_OFF - 1e-4f) {
                 effectsApplyQueue.submit(currentVideoEffects, refreshOutput = true)
             }
         }
@@ -975,7 +1056,8 @@ internal class MpvPlaybackBackend(
             if (currentVrMode.enabled && sizeChanged) {
                 vrApplyQueue.submit(currentVrMode, refreshOutput = true)
             }
-            if (sizeChanged && currentVideoEffects.effective().needsShader) {
+            if (sizeChanged && (currentVideoEffects.effective().needsShader ||
+                    effectsApplyQueue.split < VideoEffects.SPLIT_OFF - 1e-4f)) {
                 effectsApplyQueue.submit(currentVideoEffects, refreshOutput = true)
             }
             if (needsPausedRedrawOnResize) {
@@ -1344,6 +1426,52 @@ internal class MpvPlaybackBackend(
         }
     }
 
+    private fun cleanupFrameFiles(dir: File) {
+        runCatching {
+            val cutoff = System.currentTimeMillis() - FRAME_FILE_MAX_AGE_MILLIS
+            dir.listFiles { file ->
+                file.isFile && file.name.startsWith(FRAME_FILE_PREFIX) && file.lastModified() < cutoff
+            }?.forEach { it.delete() }
+        }
+    }
+
+    /** 在 IO 线程上把截图解成小样本并计算亮度直方图；保留 PNG 文件供 Coil 直接加载。 */
+    private fun frameSnapshotOf(file: File, maxWidth: Int): PlayerFrameSnapshot? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val targetWidth = maxWidth.coerceAtLeast(96)
+        var sample = 1
+        while (bounds.outWidth / sample > targetWidth * 2) sample *= 2
+        val bitmap = BitmapFactory.decodeFile(
+            file.absolutePath,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        ) ?: return null
+        return try {
+            val stepX = maxOf(1, bitmap.width / FRAME_SAMPLE_SIDE)
+            val stepY = maxOf(1, bitmap.height / FRAME_SAMPLE_SIDE)
+            val values = ArrayList<Float>((bitmap.width / stepX + 1) * (bitmap.height / stepY + 1))
+            var y = 0
+            while (y < bitmap.height) {
+                var x = 0
+                while (x < bitmap.width) {
+                    val pixel = bitmap.getPixel(x, y)
+                    values.add(
+                        0.2126f * (Color.red(pixel) / 255f) +
+                            0.7152f * (Color.green(pixel) / 255f) +
+                            0.0722f * (Color.blue(pixel) / 255f),
+                    )
+                    x += stepX
+                }
+                y += stepY
+            }
+            val stats = FrameLumaStats.fromLuma(values.toFloatArray()) ?: return null
+            PlayerFrameSnapshot(imageUri = file.absolutePath, stats = stats)
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     private companion object {
         const val VIDEO_OUTPUT = "gpu"
         /** 进入 VR 时优先 gpu-next；没有 libplacebo 的设备自动回落 gpu。 */
@@ -1372,6 +1500,9 @@ internal class MpvPlaybackBackend(
 
         // 够盖住一组交替刷的句子，又不至于把隔了很久再出现的同一个问题也吞掉
         const val RECENT_MPV_LINES = 16
+        const val FRAME_FILE_PREFIX = "piko_frame_"
+        const val FRAME_FILE_MAX_AGE_MILLIS = 24L * 60L * 60L * 1000L
+        const val FRAME_SAMPLE_SIDE = 96
     }
 }
 

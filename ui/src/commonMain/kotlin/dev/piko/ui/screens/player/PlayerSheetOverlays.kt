@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import dev.piko.shared.media.player.MediaTrack
 import dev.piko.shared.media.player.PlaybackStatsSection
 import dev.piko.shared.media.player.PlayerAspectRatio
+import dev.piko.shared.media.player.PlayerFrameSnapshot
 import dev.piko.shared.media.player.PlaylistEntry
 import dev.piko.shared.media.player.VideoCropRegion
 import dev.piko.shared.media.player.VideoDecodeMode
@@ -76,6 +77,8 @@ internal fun PlayerSheetsOverlay(
     vrMode: VrModeState?,
     videoEffects: VideoEffects?,
     videoEffectsStatus: VideoEffectsStatus,
+    frameSnapshot: PlayerFrameSnapshot?,
+    effectsSplit: Float?,
     decodeMode: VideoDecodeMode?,
     seekStepSeconds: Int,
     longPressSpeed: Float,
@@ -91,6 +94,8 @@ internal fun PlayerSheetsOverlay(
     onAspectRatioChange: (PlayerAspectRatio) -> Unit,
     onVrModeChange: (VrModeState) -> Unit,
     onVideoEffectsChange: (VideoEffects) -> Unit,
+    onRequestFrame: () -> Unit,
+    onEffectsSplitChange: (Float?) -> Unit,
     onDecodeModeChange: ((VideoDecodeMode) -> Unit)?,
     onBeginCropEdit: () -> Unit,
     onSeekStepChange: ((Int) -> Unit)?,
@@ -160,6 +165,10 @@ internal fun PlayerSheetsOverlay(
                 PicturePanel(
                     effects = effects,
                     status = videoEffectsStatus,
+                    frameSnapshot = frameSnapshot,
+                    effectsSplit = effectsSplit,
+                    onRequestFrame = onRequestFrame,
+                    onEffectsSplitChange = onEffectsSplitChange,
                     onChange = onVideoEffectsChange,
                 )
             }

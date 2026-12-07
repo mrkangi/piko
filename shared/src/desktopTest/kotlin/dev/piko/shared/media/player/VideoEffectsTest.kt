@@ -1,5 +1,6 @@
 package dev.piko.shared.media.player
 
+import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -58,8 +59,29 @@ class VideoEffectsTest {
 
     @Test
     fun monoPresetDesaturates() {
-        val mono = VideoEffects().withPreset(GradePreset.Mono)
+        val mono = VideoEffects().withPreset(GradePreset.Mono, intensity = 1f)
         assertEquals(-1f, mono.saturation)
+    }
+
+    @Test
+    fun presetIntensityScalesAllParameters() {
+        val full = VideoEffects().withPreset(GradePreset.Vivid, intensity = 1f)
+        val half = VideoEffects().withPreset(GradePreset.Vivid, intensity = 0.5f)
+        assertTrue(abs(full.saturation / 2f - half.saturation) < 1e-4f)
+        assertTrue(abs(full.vibrance / 2f - half.vibrance) < 1e-4f)
+        assertTrue(abs(full.sharpen / 2f - half.sharpen) < 1e-4f)
+    }
+
+    @Test
+    fun presetIntensityAdjustsCurrentPresetOnly() {
+        val cinematic = VideoEffects().withPreset(GradePreset.Cinematic, intensity = 0.8f)
+        val updated = cinematic.withPresetIntensity(0.4f)
+        assertEquals(GradePreset.Cinematic, updated.preset)
+        assertTrue(abs(updated.presetIntensity - 0.4f) < 1e-4f)
+        assertTrue(abs(cinematic.contrast / 2f - updated.contrast) < 1e-4f)
+
+        val custom = cinematic.custom()
+        assertEquals(custom, custom.withPresetIntensity(0.1f))
     }
 
     @Test
@@ -172,12 +194,26 @@ class VideoEffectsTest {
     fun shaderOptsCoverEveryParam() {
         val opts = MpvEffectsShader.shaderOptsOf(VideoEffects(enabled = true, sharpen = 0.5f))
         assertTrue(opts.contains("piko_sharpen=0.50000"))
-        assertEquals(11, opts.split(',').size)
+        assertEquals(17, opts.split(',').size)
         val prefixed = MpvEffectsShader.shaderOptsOf(
             VideoEffects(enabled = true, sharpen = 0.5f),
             shaderName = "piko_fx_1",
         )
         assertTrue(prefixed.contains("piko_fx_1/piko_sharpen=0.50000"))
+    }
+
+    @Test
+    fun splitTurnsOnShaderBasicGradingOnlyWhileComparing() {
+        val effects = VideoEffects(enabled = true, brightness = 0.2f, contrast = 0.3f)
+        val off = MpvEffectsShader.shaderOptsOf(effects)
+        assertTrue(off.contains("piko_split=1.00000"))
+        assertTrue(off.contains("piko_brightness=0.00000"))
+        assertTrue(off.contains("piko_contrast=0.00000"))
+
+        val split = MpvEffectsShader.shaderOptsOf(effects, split = 0.4f)
+        assertTrue(split.contains("piko_split=0.40000"))
+        assertTrue(split.contains("piko_brightness=0.20000"))
+        assertTrue(split.contains("piko_contrast=0.30000"))
     }
 
     @Test

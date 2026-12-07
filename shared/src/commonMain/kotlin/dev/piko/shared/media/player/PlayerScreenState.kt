@@ -124,6 +124,15 @@ class PlayerScreenState(
     /** 画面效果着色器状态；读的是后端 Compose State，状态变化会触发重组。 */
     val videoEffectsStatus: VideoEffectsStatus get() = backend.videoEffectsStatus
 
+    /** 画面面板打开时截取的原片帧，用于预设缩略图与直方图推荐；截帧失败时为 null。 */
+    var frameSnapshot by mutableStateOf<PlayerFrameSnapshot?>(null)
+        private set
+    private var frameCaptureJob: Job? = null
+
+    /** A/B 分屏界线；null 表示关闭。 */
+    var effectsSplit by mutableStateOf<Float?>(null)
+        private set
+
     /** 退避重连或换源途中。期间不报错，否则每次重连都会闪一次失败卡片。 */
     var isRecovering by mutableStateOf(false)
         private set
@@ -535,10 +544,37 @@ class PlayerScreenState(
         val next = effects.normalized()
         if (next == videoEffects) return
         videoEffects = next
+        if (!next.enabled || next.preset == GradePreset.Original) updateEffectsSplit(null)
         backend.setVideoEffects(next)
     }
 
-    fun resetVideoEffects() = updateVideoEffects(VideoEffects())
+    fun resetVideoEffects() {
+        updateEffectsSplit(null)
+        updateVideoEffects(VideoEffects())
+    }
+
+    /** 截一帧原片给画面面板用。重复打开面板时只保留最新一次请求。 */
+    fun captureFrameSnapshot() {
+        if (!supportsVideoEffects || released || frameCaptureJob?.isActive == true) return
+        frameCaptureJob = scope.launch {
+            var snapshot = runCatching { backend.captureFrame() }.getOrNull()
+            if (snapshot == null) {
+                // 首帧还没渲染或截图线程正忙时再等一小会儿，避免面板永久停在渐变占位。
+                delay(350)
+                snapshot = runCatching { backend.captureFrame() }.getOrNull()
+            }
+            if (!released) frameSnapshot = snapshot
+        }
+    }
+
+    /** 设置 A/B 分屏界线；null 关闭。参数在状态层限幅，界面只负责拖动。 */
+    fun updateEffectsSplit(position: Float?) {
+        if (!supportsVideoEffects) return
+        val next = position?.takeIf { it.isFinite() }?.coerceIn(0.05f, 0.95f)
+        if (next == effectsSplit) return
+        effectsSplit = next
+        backend.setEffectsSplit(next)
+    }
 
     /** 只对当前文件生效，不动设置页的默认值。切档要重新打开文件，必有一瞬黑帧。 */
     fun selectDecodeMode(mode: VideoDecodeMode) {
@@ -606,6 +642,8 @@ class PlayerScreenState(
         this.fileId = fileId
         title = fileName
         localPathHint = localPath
+        frameSnapshot = null
+        updateEffectsSplit(null)
         localPlaybackPath = null
         mediaInfo = null
         activeQuality = null
