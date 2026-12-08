@@ -127,11 +127,16 @@ class PlayerScreenState(
     /** 画面面板打开时截取的原片帧，用于预设缩略图与直方图推荐；截帧失败时为 null。 */
     var frameSnapshot by mutableStateOf<PlayerFrameSnapshot?>(null)
         private set
-    private var frameCaptureJob: Job? = null
 
-    /** A/B 分屏界线；null 表示关闭。 */
-    var effectsSplit by mutableStateOf<Float?>(null)
+    /** 画面面板里的左右对照：原片与当前效果各截一帧。 */
+    var comparisonFrames by mutableStateOf<PlayerFramePair?>(null)
         private set
+    var comparisonLoading by mutableStateOf(false)
+        private set
+    var comparisonFailed by mutableStateOf(false)
+        private set
+    private var comparisonPanelOpen = false
+    private var comparisonJob: Job? = null
 
     /** 退避重连或换源途中。期间不报错，否则每次重连都会闪一次失败卡片。 */
     var isRecovering by mutableStateOf(false)
@@ -544,36 +549,47 @@ class PlayerScreenState(
         val next = effects.normalized()
         if (next == videoEffects) return
         videoEffects = next
-        if (!next.enabled || next.preset == GradePreset.Original) updateEffectsSplit(null)
         backend.setVideoEffects(next)
+        if (comparisonPanelOpen) refreshComparisonFrames()
     }
 
-    fun resetVideoEffects() {
-        updateEffectsSplit(null)
-        updateVideoEffects(VideoEffects())
-    }
+    fun resetVideoEffects() = updateVideoEffects(VideoEffects())
 
-    /** 截一帧原片给画面面板用。重复打开面板时只保留最新一次请求。 */
-    fun captureFrameSnapshot() {
-        if (!supportsVideoEffects || released || frameCaptureJob?.isActive == true) return
-        frameCaptureJob = scope.launch {
-            var snapshot = runCatching { backend.captureFrame() }.getOrNull()
-            if (snapshot == null) {
-                // 首帧还没渲染或截图线程正忙时再等一小会儿，避免面板永久停在渐变占位。
-                delay(350)
-                snapshot = runCatching { backend.captureFrame() }.getOrNull()
-            }
-            if (!released) frameSnapshot = snapshot
+    /** 画面面板打开/关闭时调用；打开后自动截取一轮原片与效果帧。 */
+    fun setComparisonVisible(visible: Boolean) {
+        comparisonPanelOpen = visible
+        if (visible) {
+            refreshComparisonFrames()
+        } else {
+            comparisonJob?.cancel()
+            comparisonJob = null
+            comparisonLoading = false
         }
     }
 
-    /** 设置 A/B 分屏界线；null 关闭。参数在状态层限幅，界面只负责拖动。 */
-    fun updateEffectsSplit(position: Float?) {
-        if (!supportsVideoEffects) return
-        val next = position?.takeIf { it.isFinite() }?.coerceIn(0.05f, 0.95f)
-        if (next == effectsSplit) return
-        effectsSplit = next
-        backend.setEffectsSplit(next)
+    /**
+     * 重新截取原片与效果帧。滑块拖动期间会不断取消上一轮，等手停下来约 450ms 才真正截，
+     * 避免每移动一点就暂停/读两张大图。
+     */
+    fun refreshComparisonFrames() {
+        if (!supportsVideoEffects || released) return
+        comparisonJob?.cancel()
+        comparisonJob = scope.launch {
+            delay(COMPARISON_DEBOUNCE_MILLIS)
+            comparisonLoading = true
+            comparisonFailed = false
+            val original = runCatching { backend.captureFrame(includeEffects = false) }.getOrNull()
+            val processed = runCatching { backend.captureFrame(includeEffects = true) }.getOrNull()
+            if (!released) {
+                if (original != null) frameSnapshot = original
+                if (original != null && processed != null) {
+                    comparisonFrames = PlayerFramePair(original, processed)
+                } else {
+                    comparisonFailed = true
+                }
+                comparisonLoading = false
+            }
+        }
     }
 
     /** 只对当前文件生效，不动设置页的默认值。切档要重新打开文件，必有一瞬黑帧。 */
@@ -643,7 +659,11 @@ class PlayerScreenState(
         title = fileName
         localPathHint = localPath
         frameSnapshot = null
-        updateEffectsSplit(null)
+        comparisonFrames = null
+        comparisonFailed = false
+        comparisonJob?.cancel()
+        comparisonJob = null
+        comparisonLoading = false
         localPlaybackPath = null
         mediaInfo = null
         activeQuality = null
@@ -695,6 +715,7 @@ class PlayerScreenState(
         released = true
         prepareJob?.cancel()
         recoveryJob?.cancel()
+        comparisonJob?.cancel()
         backend.stop()
         val oldStreams = detachPrepared()
         if (!backend.requiresAsyncStopDrain && afterClosed == null) {
@@ -1116,6 +1137,7 @@ class PlayerScreenState(
         const val RESUME_TIP_MILLIS = 5_000L
         const val STABLE_PLAYBACK_MILLIS = 15_000L
         const val STOP_DRAIN_TIMEOUT_MILLIS = 350L
+        const val COMPARISON_DEBOUNCE_MILLIS = 450L
 
         // 零拷贝硬解出帧节奏的观察窗口：连续 6 次、每次 2.5 秒，约 15 秒出结论
         const val DECODE_WATCH_SAMPLES = 6

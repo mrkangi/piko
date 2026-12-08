@@ -65,6 +65,12 @@ data class PlayerFrameSnapshot(
     val stats: FrameLumaStats,
 )
 
+/** 同一轮截取的原片与效果帧，供画面面板里的左右双预览使用。 */
+data class PlayerFramePair(
+    val original: PlayerFrameSnapshot,
+    val processed: PlayerFrameSnapshot,
+)
+
 /**
  * 根据原片帧的亮度分布给出当前风格的推荐强度。
  *

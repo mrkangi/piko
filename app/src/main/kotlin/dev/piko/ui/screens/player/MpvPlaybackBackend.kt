@@ -521,7 +521,7 @@ internal class MpvPlaybackBackend(
         effectsApplyQueue.submit(currentVideoEffects, split = next)
     }
 
-    override suspend fun captureFrame(maxWidth: Int): PlayerFrameSnapshot? {
+    override suspend fun captureFrame(maxWidth: Int, includeEffects: Boolean): PlayerFrameSnapshot? {
         if (!supportsVideoEffects || released) return null
         val dir = File(context.cacheDir, "frame-previews").apply { mkdirs() }
         if (!dir.isDirectory) return null
@@ -533,7 +533,8 @@ internal class MpvPlaybackBackend(
                     val ok = runCatching {
                         val oldSw = runCatching { mpv.getPropertyString("screenshot-sw") }.getOrNull()
                         val oldFormat = runCatching { mpv.getPropertyString("screenshot-format") }.getOrNull()
-                        runCatching { mpv.setPropertyString("screenshot-sw", "yes") }
+                        // 原片走软件截图，不带用户着色器；效果预览走 GPU 截图，包含当前调色/美颜。
+                        runCatching { mpv.setPropertyString("screenshot-sw", if (includeEffects) "no" else "yes") }
                         runCatching { mpv.setPropertyString("screenshot-format", "png") }
                         try {
                             // video 模式不带字幕与 OSD；screenshot-sw=yes 不带用户着色器，拿到的是原片。
@@ -689,12 +690,9 @@ internal class MpvPlaybackBackend(
             val gamma = runCatching { mpv.getPropertyString("video-params/gamma") }.getOrNull()
             hdrVideo = gamma == "pq" || gamma == "hlg"
         }
-        // HDR 在 MAIN 阶段仍是 PQ/HLG 编码，肤色阈值不成立；只停美颜，调色照常。
-        val effects = if (hdrVideo) {
-            base.copy(beauty = base.beauty.copy(enabled = false, smooth = 0f, whiten = 0f, rosy = 0f))
-        } else {
-            base
-        }
+        // HDR 在 MAIN 阶段仍是 PQ/HLG 编码，美颜用肤色窗口 + 中间调兜底做近似处理，
+        // 不再整体停用，否则 HDR 片源上用户会看到「美颜完全没反应」。
+        val effects = base
         // 分屏时均衡器必须清零，否则左右两侧都会被它影响；基础调色改由着色器执行。
         applyEqualizer(effects, bypass = splitActive)
         applyDeband(effects)

@@ -155,7 +155,10 @@ interface PlaybackBackend {
      *
      * 截图强制走软件路径且不带用户着色器、字幕与 OSD，得到的是「原片」而不是当前效果。
      */
-    suspend fun captureFrame(maxWidth: Int = 480): PlayerFrameSnapshot? = null
+    suspend fun captureFrame(
+        maxWidth: Int = 480,
+        includeEffects: Boolean = false,
+    ): PlayerFrameSnapshot? = null
 
     /**
      * A/B 分屏界线（0..1）。左侧显示原片，右侧显示当前效果；null 或 1 关闭分屏。

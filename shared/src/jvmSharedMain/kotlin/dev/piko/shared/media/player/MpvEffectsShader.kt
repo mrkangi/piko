@@ -217,8 +217,16 @@ object MpvEffectsShader {
         float piko_skin_mask(vec3 c) {
             float cb = -0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b + 0.5;
             float cr = 0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b + 0.5;
-            return piko_soft_window(cb, 0.28, 0.52, 0.04) *
-                   piko_soft_window(cr, 0.50, 0.70, 0.04);
+            float skin = piko_soft_window(cb, 0.24, 0.56, 0.06) *
+                         piko_soft_window(cr, 0.46, 0.74, 0.06);
+            // 肤色窗口在 HDR/偏色片源上可能整体偏移，用中间调 + 有彩度区域兜底，
+            // 避免美颜在这些片源上完全找不到可处理的像素。
+            float luma = piko_luma(c);
+            float midtone = smoothstep(0.10, 0.30, luma) *
+                            (1.0 - smoothstep(0.82, 0.98, luma));
+            float chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+            float fallback = midtone * smoothstep(0.03, 0.15, chroma) * 0.35;
+            return clamp(max(skin, fallback), 0.0, 1.0);
         }
 
         float piko_edge() {
@@ -256,33 +264,48 @@ object MpvEffectsShader {
                 vec3 c0 = src.rgb;
                 vec3 c = c0;
 
-                c += piko_brightness * 0.25;
-                c = (c - 0.5) * (1.0 + piko_contrast) + 0.5;
-                c = mix(vec3(piko_luma(c)), c, clamp(1.0 + piko_saturation, 0.0, 2.0));
-                c = pow(max(c, vec3(0.0)), vec3(1.0 / clamp(1.0 + piko_gamma, 0.5, 2.0)));
-                c = piko_hue_rotate(c, piko_hue * 3.14159265);
+                // 分屏关闭时这些参数恒为 0；用 uniform 分支跳过，普通播放不为 A/B 付逐像素代价。
+                if (piko_split < 0.999) {
+                    c += piko_brightness * 0.25;
+                    c = (c - 0.5) * (1.0 + piko_contrast) + 0.5;
+                    c = mix(vec3(piko_luma(c)), c, clamp(1.0 + piko_saturation, 0.0, 2.0));
+                    c = pow(max(c, vec3(0.0)), vec3(1.0 / clamp(1.0 + piko_gamma, 0.5, 2.0)));
+                    c = piko_hue_rotate(c, piko_hue * 3.14159265);
+                }
             """.trimIndent(),
         )
         append('\n')
         if (beauty) {
             append(
                 """
-                    float r = 9.0 * piko_scale();
-                    vec3 low = (
-                        HOOKED_texOff(vec2(0.0, 0.0)).rgb * 0.20 +
-                        (HOOKED_texOff(vec2(r, 0.0)) + HOOKED_texOff(vec2(-r, 0.0)) +
-                         HOOKED_texOff(vec2(0.0, r)) + HOOKED_texOff(vec2(0.0, -r))).rgb * 0.12 +
-                        (HOOKED_texOff(vec2(r, r)) + HOOKED_texOff(vec2(-r, r)) +
-                         HOOKED_texOff(vec2(r, -r)) + HOOKED_texOff(vec2(-r, -r))).rgb * 0.08
+                    float s = piko_scale();
+                    float r1 = 4.0 * s;
+                    vec3 low1 = (
+                        HOOKED_texOff(vec2(0.0, 0.0)).rgb * 0.40 +
+                        (HOOKED_texOff(vec2(r1, 0.0)) + HOOKED_texOff(vec2(-r1, 0.0)) +
+                         HOOKED_texOff(vec2(0.0, r1)) + HOOKED_texOff(vec2(0.0, -r1))).rgb * 0.15
                     );
+                    float r2 = 14.0 * s;
+                    vec3 low2 = (
+                        HOOKED_texOff(vec2(0.0, 0.0)).rgb * 0.20 +
+                        (HOOKED_texOff(vec2(r2, 0.0)) + HOOKED_texOff(vec2(-r2, 0.0)) +
+                         HOOKED_texOff(vec2(0.0, r2)) + HOOKED_texOff(vec2(0.0, -r2))).rgb * 0.12 +
+                        (HOOKED_texOff(vec2(r2, r2)) + HOOKED_texOff(vec2(-r2, r2)) +
+                         HOOKED_texOff(vec2(r2, -r2)) + HOOKED_texOff(vec2(-r2, -r2))).rgb * 0.08
+                    );
+                    vec3 low = mix(low1, low2, 0.65);
                     float mask = piko_skin_mask(c0);
                     float edge = piko_edge();
-                    float atten = mask * (1.0 - edge) * piko_beauty_smooth;
-                    c = low + (c0 - low) * (1.0 - atten);
-                    float white_gamma = 1.0 + (0.52 - 1.0) * piko_beauty_whiten;
+                    float atten = clamp(
+                        mask * (1.0 - edge * 0.7) * (0.35 + 0.65 * piko_beauty_smooth),
+                        0.0,
+                        0.92
+                    );
+                    c = mix(c0, low, atten);
+                    float white_gamma = 1.0 + (0.45 - 1.0) * piko_beauty_whiten;
                     vec3 lifted = pow(max(c, vec3(0.0)), vec3(white_gamma));
-                    c = mix(c, lifted, mask * piko_beauty_whiten);
-                    c += vec3(0.08, 0.01, 0.03) * piko_beauty_rosy * mask;
+                    c = mix(c, lifted, mask * piko_beauty_whiten * 0.9);
+                    c += vec3(0.10, 0.015, 0.04) * piko_beauty_rosy * mask;
                 """.trimIndent(),
             )
             append('\n')

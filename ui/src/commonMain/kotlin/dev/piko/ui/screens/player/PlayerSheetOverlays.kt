@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import dev.piko.shared.media.player.MediaTrack
 import dev.piko.shared.media.player.PlaybackStatsSection
 import dev.piko.shared.media.player.PlayerAspectRatio
+import dev.piko.shared.media.player.PlayerFramePair
 import dev.piko.shared.media.player.PlayerFrameSnapshot
 import dev.piko.shared.media.player.PlaylistEntry
 import dev.piko.shared.media.player.VideoCropRegion
@@ -78,7 +79,9 @@ internal fun PlayerSheetsOverlay(
     videoEffects: VideoEffects?,
     videoEffectsStatus: VideoEffectsStatus,
     frameSnapshot: PlayerFrameSnapshot?,
-    effectsSplit: Float?,
+    comparisonFrames: PlayerFramePair?,
+    comparisonLoading: Boolean,
+    comparisonFailed: Boolean,
     decodeMode: VideoDecodeMode?,
     seekStepSeconds: Int,
     longPressSpeed: Float,
@@ -94,8 +97,8 @@ internal fun PlayerSheetsOverlay(
     onAspectRatioChange: (PlayerAspectRatio) -> Unit,
     onVrModeChange: (VrModeState) -> Unit,
     onVideoEffectsChange: (VideoEffects) -> Unit,
-    onRequestFrame: () -> Unit,
-    onEffectsSplitChange: (Float?) -> Unit,
+    onComparisonVisible: (Boolean) -> Unit,
+    onRefreshComparison: () -> Unit,
     onDecodeModeChange: ((VideoDecodeMode) -> Unit)?,
     onBeginCropEdit: () -> Unit,
     onSeekStepChange: ((Int) -> Unit)?,
@@ -166,9 +169,11 @@ internal fun PlayerSheetsOverlay(
                     effects = effects,
                     status = videoEffectsStatus,
                     frameSnapshot = frameSnapshot,
-                    effectsSplit = effectsSplit,
-                    onRequestFrame = onRequestFrame,
-                    onEffectsSplitChange = onEffectsSplitChange,
+                    comparisonFrames = comparisonFrames,
+                    comparisonLoading = comparisonLoading,
+                    comparisonFailed = comparisonFailed,
+                    onComparisonVisible = onComparisonVisible,
+                    onRefreshComparison = onRefreshComparison,
                     onChange = onVideoEffectsChange,
                 )
             }

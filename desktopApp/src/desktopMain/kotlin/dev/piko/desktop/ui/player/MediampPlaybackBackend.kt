@@ -606,7 +606,7 @@ internal class MediampPlaybackBackend(
         effectsApplyQueue.submit(currentVideoEffects, split = next)
     }
 
-    override suspend fun captureFrame(maxWidth: Int): PlayerFrameSnapshot? {
+    override suspend fun captureFrame(maxWidth: Int, includeEffects: Boolean): PlayerFrameSnapshot? {
         if (closing || !supportsVideoEffects) return null
         val handle = mpv ?: return null
         val dir = PikoHome.root.resolve("cache/frame-previews").toFile().apply { mkdirs() }
@@ -620,7 +620,8 @@ internal class MediampPlaybackBackend(
                         val ok = runCatching {
                             val oldSw = runCatching { handle.getPropertyString("screenshot-sw") }.getOrNull()
                             val oldFormat = runCatching { handle.getPropertyString("screenshot-format") }.getOrNull()
-                            runCatching { handle.setPropertyString("screenshot-sw", "yes") }
+                            // 原片走软件截图，不带用户着色器；效果预览走 GPU 截图，包含当前调色/美颜。
+                            runCatching { handle.setPropertyString("screenshot-sw", if (includeEffects) "no" else "yes") }
                             runCatching { handle.setPropertyString("screenshot-format", "png") }
                             try {
                                 // video 模式不带字幕与 OSD；screenshot-sw=yes 不带用户着色器，拿到的是原片。
@@ -671,11 +672,8 @@ internal class MediampPlaybackBackend(
             val gamma = runCatching { handle.getPropertyString("video-params/gamma") }.getOrNull()
             hdrVideo = gamma == "pq" || gamma == "hlg"
         }
-        val effects = if (hdrVideo) {
-            base.copy(beauty = base.beauty.copy(enabled = false, smooth = 0f, whiten = 0f, rosy = 0f))
-        } else {
-            base
-        }
+        // HDR 也走近似美颜，见 Android 端说明。
+        val effects = base
         // 分屏时均衡器清零，基础调色改由着色器执行，否则左侧原片也会被均衡器影响。
         applyEqualizer(handle, effects, bypass = splitActive)
         handle.setPropertyString("deband", if (effects.deband) "yes" else "no")

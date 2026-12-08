@@ -77,6 +77,7 @@ import dev.piko.shared.i18n.tr
 import dev.piko.shared.media.player.MediaTrack
 import dev.piko.shared.media.player.PlaybackStatsSection
 import dev.piko.shared.media.player.PlayerAspectRatio
+import dev.piko.shared.media.player.PlayerFramePair
 import dev.piko.shared.media.player.PlayerFrameSnapshot
 import dev.piko.shared.media.player.PlaylistEntry
 import dev.piko.shared.media.player.VideoCropRegion
@@ -121,10 +122,12 @@ fun MobilePlayerControls(
     videoEffects: VideoEffects? = null,
     videoEffectsStatus: VideoEffectsStatus = VideoEffectsStatus.Off,
     frameSnapshot: PlayerFrameSnapshot? = null,
-    effectsSplit: Float? = null,
+    comparisonFrames: PlayerFramePair? = null,
+    comparisonLoading: Boolean = false,
+    comparisonFailed: Boolean = false,
     onVideoEffectsChange: (VideoEffects) -> Unit = {},
-    onRequestFrame: () -> Unit = {},
-    onEffectsSplitChange: (Float?) -> Unit = {},
+    onComparisonVisible: (Boolean) -> Unit = {},
+    onRefreshComparison: () -> Unit = {},
     /** 拖动画面转视角的增量；由状态持有者同步累加，见 PlayerScreenState.panVr。 */
     onVrPan: (deltaYawRadians: Float, deltaPitchRadians: Float) -> Unit = { _, _ -> },
     /** 视野缩放倍数，大于 1 是拉近。 */
@@ -403,14 +406,6 @@ fun MobilePlayerControls(
                     }
                 },
             )
-
-            if (effectsSplit != null && !vrEnabled && !ui.isLocked && errorMessage == null) {
-                SplitCompareOverlay(
-                    position = effectsSplit,
-                    onChange = onEffectsSplitChange,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
 
             PlayerBottomStack(controlsVisible = bottomBarVisible, isLandscape = isLandscape) {
                 snackbarHost()
@@ -755,7 +750,9 @@ fun MobilePlayerControls(
                 videoEffects = videoEffects,
                 videoEffectsStatus = videoEffectsStatus,
                 frameSnapshot = frameSnapshot,
-                effectsSplit = effectsSplit,
+                comparisonFrames = comparisonFrames,
+                comparisonLoading = comparisonLoading,
+                comparisonFailed = comparisonFailed,
                 decodeMode = decodeMode,
                 onDecodeModeChange = onDecodeModeChange,
                 seekStepSeconds = seekStepSeconds,
@@ -772,8 +769,8 @@ fun MobilePlayerControls(
                 onAspectRatioChange = onAspectRatioChange,
                 onVrModeChange = onVrModeChange,
                 onVideoEffectsChange = onVideoEffectsChange,
-                onRequestFrame = onRequestFrame,
-                onEffectsSplitChange = onEffectsSplitChange,
+                onComparisonVisible = onComparisonVisible,
+                onRefreshComparison = onRefreshComparison,
                 onBeginCropEdit = { ui.beginCropEdit(aspectRatio, onAspectRatioChange) },
                 onSeekStepChange = onSeekStepChange,
                 onLongPressSpeedChange = onLongPressSpeedChange,
@@ -786,125 +783,3 @@ fun MobilePlayerControls(
         }
     }
 }
-
-/**
- * A/B 分屏的分界线与拖动热区。
- *
- * 画面本身由 mpv 着色器按 `piko_split` 混合；这里只画竖线、标签和中间的圆点。
- * 只有按在竖线附近才会接管手势，其余区域的播放手势照常。
- */
-@Composable
-private fun SplitCompareOverlay(
-    position: Float,
-    onChange: (Float?) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val currentPosition by rememberUpdatedState(position)
-    val currentOnChange by rememberUpdatedState(onChange)
-    BoxWithConstraints(modifier) {
-        val widthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
-        val slopPx = with(LocalDensity.current) { SPLIT_TOUCH_SLOP.toPx() }
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(widthPx, slopPx) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val splitX = size.width * currentPosition
-                        if (abs(down.position.x - splitX) > slopPx) return@awaitEachGesture
-                        down.consume()
-                        var next = currentPosition
-                        var lastX = down.position.x
-                        var lastEmit = TimeSource.Monotonic.markNow()
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) {
-                                currentOnChange(next)
-                                change.consume()
-                                break
-                            }
-                            val dx = change.position.x - lastX
-                            lastX = change.position.x
-                            next = (next + dx / widthPx).coerceIn(0.05f, 0.95f)
-                            if (lastEmit.elapsedNow() >= 33.milliseconds) {
-                                currentOnChange(next)
-                                lastEmit = TimeSource.Monotonic.markNow()
-                            }
-                            change.consume()
-                        }
-                    }
-                },
-        )
-        Canvas(Modifier.fillMaxSize()) {
-            val x = size.width * position
-            drawLine(
-                color = Color.White.copy(alpha = 0.92f),
-                start = Offset(x, 0f),
-                end = Offset(x, size.height),
-                strokeWidth = 2.dp.toPx(),
-            )
-            val center = Offset(x, size.height / 2f)
-            drawCircle(color = Color.White.copy(alpha = 0.94f), radius = 17.dp.toPx(), center = center)
-            drawCircle(
-                color = Color.Black.copy(alpha = 0.20f),
-                radius = 17.dp.toPx(),
-                center = center,
-                style = Stroke(width = 1.dp.toPx()),
-            )
-            drawLine(
-                color = Color.Black.copy(alpha = 0.55f),
-                start = Offset(x - 5.dp.toPx(), center.y),
-                end = Offset(x - 1.dp.toPx(), center.y),
-                strokeWidth = 2.dp.toPx(),
-            )
-            drawLine(
-                color = Color.Black.copy(alpha = 0.55f),
-                start = Offset(x + 1.dp.toPx(), center.y),
-                end = Offset(x + 5.dp.toPx(), center.y),
-                strokeWidth = 2.dp.toPx(),
-            )
-        }
-        Surface(
-            color = Color.Black.copy(alpha = 0.55f),
-            contentColor = Color.White,
-            shape = MaterialTheme.shapes.small,
-            modifier = Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = 12.dp),
-        ) {
-            Text(
-                text = tr("原片", "Original", "原画", "원본", "原片"),
-                style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-        }
-        Surface(
-            color = Color.Black.copy(alpha = 0.55f),
-            contentColor = Color.White,
-            shape = MaterialTheme.shapes.small,
-            modifier = Modifier.align(Alignment.TopEnd).padding(end = 12.dp, top = 12.dp),
-        ) {
-            Text(
-                text = tr("效果", "Effect", "効果", "효과", "效果"),
-                style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-        }
-        Surface(
-            color = Color.Black.copy(alpha = 0.62f),
-            contentColor = Color.White,
-            shape = MaterialTheme.shapes.small,
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 72.dp)
-                .clickable { currentOnChange(null) },
-        ) {
-            Text(
-                text = tr("退出 A/B", "Exit A/B", "A/B を終了", "A/B 종료", "退出 A/B"),
-                style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-            )
-        }
-    }
-}
-
-private val SPLIT_TOUCH_SLOP = 40.dp

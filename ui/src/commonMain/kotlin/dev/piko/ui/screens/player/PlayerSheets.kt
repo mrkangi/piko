@@ -116,6 +116,7 @@ import dev.piko.shared.media.player.VideoDecodeMode
 import dev.piko.shared.media.player.VideoEffects
 import dev.piko.shared.media.player.VideoEffectsStatus
 import dev.piko.shared.media.player.PlaylistEntry
+import dev.piko.shared.media.player.PlayerFramePair
 import dev.piko.shared.media.player.PlayerFrameSnapshot
 import dev.piko.shared.media.player.PresetAdvisor
 import dev.piko.shared.media.player.VrEye
@@ -1049,9 +1050,11 @@ internal fun PicturePanel(
     effects: VideoEffects,
     status: VideoEffectsStatus = VideoEffectsStatus.Off,
     frameSnapshot: PlayerFrameSnapshot? = null,
-    effectsSplit: Float? = null,
-    onRequestFrame: () -> Unit = {},
-    onEffectsSplitChange: (Float?) -> Unit = {},
+    comparisonFrames: PlayerFramePair? = null,
+    comparisonLoading: Boolean = false,
+    comparisonFailed: Boolean = false,
+    onComparisonVisible: (Boolean) -> Unit = {},
+    onRefreshComparison: () -> Unit = {},
     onChange: (VideoEffects) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1060,33 +1063,37 @@ internal fun PicturePanel(
     var section by remember { mutableStateOf(PictureSection.Color) }
     var savedForCompare by remember { mutableStateOf<VideoEffects?>(null) }
     val latestEffects by rememberUpdatedState(effects)
-    LaunchedEffect(Unit) { onRequestFrame() }
     val recommendedIntensity = frameSnapshot?.let {
         PresetAdvisor.recommendedIntensity(it.stats, effects.preset)
     }
-    val hasVisibleEffect = effects.enabled && (
-        effects.preset != GradePreset.Original ||
-            effects.needsShader ||
-            effects.brightness != 0f ||
-            effects.contrast != 0f ||
-            effects.saturation != 0f ||
-            effects.gamma != 0f ||
-            effects.hue != 0f
-        )
     // 按住对比时临时关掉效果；面板被划走也要恢复，不能让用户留在原片状态。
     DisposableEffect(Unit) {
+        onComparisonVisible(true)
         onDispose {
+            onComparisonVisible(false)
             savedForCompare?.let(onChange)
             savedForCompare = null
         }
     }
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(24.dp),
+        modifier = modifier.fillMaxWidth().fillMaxHeight(),
     ) {
+        ComparisonPreview(
+            frames = comparisonFrames,
+            loading = comparisonLoading,
+            failed = comparisonFailed,
+            onRefresh = onRefreshComparison,
+            modifier = Modifier.padding(start = 24.dp, end = 24.dp),
+        )
+        Spacer(Modifier.height(12.dp))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(24.dp),
+        ) {
         SettingsSection(
             tr("画面效果", "Picture effects", "画質効果", "화면 효과", "畫面效果"),
             trailing = if (effects.enabled) effects.preset.label else tr("关闭", "Off", "オフ", "끔", "關閉"),
@@ -1227,46 +1234,6 @@ internal fun PicturePanel(
                             }
                         }
                     }
-                }
-            }
-
-            SettingsSection(tr("A/B 对比", "A/B compare", "A/B 比較", "A/B 비교", "A/B 對比")) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    ToggleButton(
-                        checked = effectsSplit != null,
-                        onCheckedChange = { enabled ->
-                            onEffectsSplitChange(if (enabled) 0.5f else null)
-                        },
-                        enabled = hasVisibleEffect,
-                    ) {
-                        Text(tr("分屏", "Split", "分割", "분할", "分割"))
-                    }
-                    Text(
-                        text = if (effectsSplit != null) {
-                            tr(
-                                "拖动画面上的竖线：左侧原片，右侧效果",
-                                "Drag the line: original on the left, effect on the right",
-                                "画面の縦線をドラッグ：左が原画、右が効果",
-                                "화면의 세로선을 끌어 왼쪽 원본, 오른쪽 효과로 비교",
-                                "拖動畫面上的直線：左側原片，右側效果",
-                            )
-                        } else {
-                            tr(
-                                "把同一帧的左右两侧放在一起看，适合确认强度和肤色",
-                                "Compare the same frame side by side to judge strength and skin tone",
-                                "同じフレームを左右に並べ、強さと肌色を確認",
-                                "같은 프레임을 좌우로 비교해 강도와 피부색을 확인",
-                                "把同一畫格的左右兩側放在一起看，適合確認強度與膚色",
-                            )
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
                 }
             }
 
@@ -1463,11 +1430,11 @@ internal fun PicturePanel(
                 }
                 Text(
                     text = tr(
-                        "HDR 片源会自动停用美颜；4K 建议用省电档",
-                        "Beauty is disabled for HDR; use Power saver for 4K",
-                        "HDR では美顔を自動停止します。4K は省電力推奨",
-                        "HDR 영상에서는 뷰티가 자동으로 꺼집니다. 4K는 절전 권장",
-                        "HDR 片源會自動停用美顏；4K 建議用省電檔",
+                        "HDR 片源使用近似美颜；4K 建议用省电档",
+                        "HDR uses approximate beauty; use Power saver for 4K",
+                        "HDR は近似美顔です。4K は省電力推奨",
+                        "HDR은 근사 뷰티입니다. 4K는 절전 권장",
+                        "HDR 片源使用近似美顏；4K 建議用省電檔",
                     ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1523,6 +1490,130 @@ internal fun PicturePanel(
                 FilledTonalButton(onClick = { onChange(VideoEffects()) }) {
                     Text(tr("重置全部", "Reset all", "すべてリセット", "모두 초기화", "全部重設"))
                 }
+            }
+        }
+        }
+    }
+}
+
+@Composable
+private fun ComparisonPreview(
+    frames: PlayerFramePair?,
+    loading: Boolean,
+    failed: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val platform = LocalPikoPlatform.current
+    val originalModel = remember(frames?.original?.imageUri, platform) {
+        frames?.original?.imageUri?.let(platform::resolveCoilModel)
+    }
+    val processedModel = remember(frames?.processed?.imageUri, platform) {
+        frames?.processed?.imageUri?.let(platform::resolveCoilModel)
+    }
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = tr("A/B 对照", "A/B compare", "A/B 比較", "A/B 비교", "A/B 對照"),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            FilledTonalButton(onClick = onRefresh, enabled = !loading) {
+                Text(if (loading) tr("更新中", "Updating", "更新中", "업데이트 중", "更新中") else tr("刷新", "Refresh", "更新", "새로고침", "重新整理"))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ComparisonWindow(
+                model = originalModel,
+                label = tr("原片", "Original", "原画", "원본", "原片"),
+                loading = false,
+                failed = false,
+                modifier = Modifier.weight(1f),
+            )
+            ComparisonWindow(
+                model = processedModel,
+                label = tr("效果", "Effect", "効果", "효과", "效果"),
+                loading = loading,
+                failed = failed,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Text(
+            text = tr(
+                "左侧原片，右侧当前效果；停手后自动刷新，也可以点「刷新」",
+                "Original on the left, current effect on the right; updates after you stop, or tap Refresh",
+                "左が原画、右が現在の効果。操作後に自動更新、または「更新」をタップ",
+                "왼쪽 원본, 오른쪽 현재 효과. 조작을 멈추면 자동 갱신되며 새로고침도 가능합니다",
+                "左側原片，右側目前效果；停手後自動更新，也可點「重新整理」",
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun ComparisonWindow(
+    model: Any?,
+    label: String,
+    loading: Boolean,
+    failed: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .aspectRatio(16f / 9f)
+            .clip(MaterialTheme.shapes.medium)
+            .background(Color.Black)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium),
+    ) {
+        if (model != null) {
+            AsyncImage(
+                model = model,
+                contentDescription = label,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Text(
+                text = if (failed) {
+                    tr("预览不可用", "Preview unavailable", "プレビュー不可", "미리보기 불가", "預覽不可用")
+                } else {
+                    tr("准备中…", "Preparing…", "準備中…", "준비 중…", "準備中…")
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.72f),
+                modifier = Modifier.align(Alignment.Center),
+            )
+        }
+        Surface(
+            color = Color.Black.copy(alpha = 0.55f),
+            contentColor = Color.White,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier.align(Alignment.TopStart).padding(6.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+        }
+        if (loading) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.55f),
+                contentColor = Color.White,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
+            ) {
+                Text(
+                    text = tr("更新中", "Updating", "更新中", "업데이트 중", "更新中"),
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
             }
         }
     }

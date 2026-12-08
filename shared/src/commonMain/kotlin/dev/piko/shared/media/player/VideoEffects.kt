@@ -127,9 +127,9 @@ data class VideoEffects(
 @Serializable
 data class BeautyState(
     val enabled: Boolean = false,
-    val smooth: Float = 0.72f,
-    val whiten: Float = 0.48f,
-    val rosy: Float = 0.05f,
+    val smooth: Float = 0.78f,
+    val whiten: Float = 0.55f,
+    val rosy: Float = 0.08f,
     val quality: BeautyQuality = BeautyQuality.Auto,
 ) {
     fun normalized(): BeautyState = copy(
@@ -228,9 +228,9 @@ enum class GradePreset {
 
 /** 预设之外的快捷美颜强度。 */
 enum class BeautyPreset(val smooth: Float, val whiten: Float, val rosy: Float) {
-    Natural(0.50f, 0.30f, 0.03f),
-    Standard(0.78f, 0.55f, 0.10f),
-    Strong(1.00f, 0.70f, 0.18f),
+    Natural(0.62f, 0.38f, 0.05f),
+    Standard(0.85f, 0.60f, 0.12f),
+    Strong(1.00f, 0.72f, 0.20f),
 }
 
 object VideoEffectsCodec {
