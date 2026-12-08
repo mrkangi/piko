@@ -6,6 +6,7 @@ import dev.piko.ui.i18n.pluralStringResource
 import dev.piko.ui.i18n.stringResource
 
 import dev.piko.shared.i18n.tr
+import dev.piko.shared.state.DriveGroupMode
 import androidx.compose.material.icons.outlined.Image
 
 import androidx.compose.foundation.background
@@ -279,6 +280,8 @@ internal fun ExplorerCommandBar(
     onPerFolderSortChange: ((Boolean) -> Unit)? = null,
     foldersFirst: Boolean = true,
     onFoldersFirstChange: ((Boolean) -> Unit)? = null,
+    groupMode: DriveGroupMode = DriveGroupMode.WORK,
+    onGroupModeChange: ((DriveGroupMode) -> Unit)? = null,
     typeFilter: FileCategory?,
     availableTypes: List<Pair<FileCategory, Int>>,
     onTypeFilterChange: (FileCategory?) -> Unit,
@@ -326,8 +329,8 @@ internal fun ExplorerCommandBar(
         }
         add(barDivider("viewDivider"))
         if (commands.sort) {
-            add(BarItem("sort", 40, sortOverflowActions(sortOrder, onSortChange, perFolderSort, onPerFolderSortChange, foldersFirst, onFoldersFirstChange)) {
-                SortButton(sortOrder, onSortChange, perFolderSort, onPerFolderSortChange, foldersFirst, onFoldersFirstChange)
+            add(BarItem("sort", 40, sortOverflowActions(sortOrder, onSortChange, perFolderSort, onPerFolderSortChange, foldersFirst, onFoldersFirstChange, groupMode, onGroupModeChange)) {
+                SortButton(sortOrder, onSortChange, perFolderSort, onPerFolderSortChange, foldersFirst, onFoldersFirstChange, groupMode, onGroupModeChange)
             })
         }
         if (commands.filter) {

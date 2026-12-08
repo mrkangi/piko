@@ -155,6 +155,10 @@ interface PikoUserPreferences {
     val driveViewModeFlow: Flow<String>
     suspend fun setDriveViewMode(mode: String)
 
+    /** 网盘列表的分组方式，存 DriveGroupMode 的名字。默认仍按作品分组。 */
+    val driveGroupModeFlow: Flow<String> get() = flowOf("WORK")
+    suspend fun setDriveGroupMode(mode: String) {}
+
     /**
      * 海报墙与图库各自的卡片大小，[view] 是 DriveViewMode 的名字，值是 ui 里 TileSize 的名字，没存过时为空串。
      * 每台设备各自的，不同步：同一档在手机与宽屏上排出的栏数相差很远。

@@ -236,6 +236,24 @@ internal class DriveTreeIndex(
     /** 无锁快速读取内存已物化的目录聚合排序上下文，供主线程即时重排使用，绝不触发 SQLite 查询或等待写锁。 */
     fun fastSortContext(): SortContext = flow.value.sortProjection ?: sortContextOf(flow.value)
 
+    /**
+     * 与「创建时间」排序同源的首次添加时间。普通文件回退到服务端 created_time；
+     * 归档取回过的实例保留 [EntryMetadata.originalCreatedAtMillis]。
+     */
+    fun originalCreatedAtMillis(files: List<FileStat>): Map<String, Long> = synchronized(lock) {
+        val snapshot = state.value
+        val projection = snapshot.sortProjection
+        buildMap {
+            for (file in files) {
+                val millis = file.params["piko_original_created_at"]?.toLongOrNull()
+                    ?: projection?.createdAtMillis?.get(file.id)
+                    ?: snapshot.entryMetadata[file.id]?.originalCreatedAtMillis
+                    ?: treeEpochMillis(file.createdTime)
+                if (millis != null) put(file.id, millis)
+            }
+        }
+    }
+
     /** A non-suspending scope for compound reads. Published State itself contains immutable folder projections. */
     fun <T> withReadState(block: (State) -> T): T = synchronized(lock) { block(state.value) }
 

@@ -66,6 +66,7 @@ enum class ActionGroup {
     Edit,
     Select,
     Sort,
+    Grouping,
     Filter,
 
     /** 「属性」，自成一组，排在危险项之前。 */

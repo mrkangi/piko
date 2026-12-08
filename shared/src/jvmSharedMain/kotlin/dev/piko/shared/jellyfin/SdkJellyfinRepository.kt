@@ -547,6 +547,7 @@ class SdkJellyfinRepository internal constructor(
             ?: parentLocationId
         val positionSeconds = user?.playbackPositionTicks?.div(10_000_000.0)?.takeIf { it > 0 }
         val lastPlayed = user?.lastPlayedDate?.toUtcIso()
+        val created = (dateCreated ?: dateLastMediaAdded)?.toUtcIso().orEmpty()
         val stat = FileStat(
             id = location.id,
             parentId = parent,
@@ -555,7 +556,7 @@ class SdkJellyfinRepository internal constructor(
             size = (source?.size ?: 0L).toString(),
             mimeType = mime,
             modifiedTime = "",
-            createdTime = "",
+            createdTime = created,
             phase = TaskPhase.COMPLETE,
             fileExtension = if (containerName.isBlank()) "" else ".$containerName",
             thumbnailLink = if (!folder && tag != null) thumbnailUrl(server, id, tag, token) else "",

@@ -219,12 +219,16 @@ class DriveScreenState(
         private set
     var sortOrder by mutableStateOf(initialSortOrder)
         private set
+    var groupMode by mutableStateOf(DriveGroupMode.WORK)
+        private set
     var perFolderSort by mutableStateOf(false)
         private set
     var foldersFirst by mutableStateOf(true)
         private set
     private var globalSortOrder = initialSortOrder
     private val folderSortOrders = LinkedHashMap<String, PikoFileSortOrder>()
+    /** 当前列表的原始添加时间，和「创建时间」排序同源；按天分组用它。 */
+    private var createdAtMillis by mutableStateOf<Map<String, Long>>(emptyMap())
 
     var searchQuery by mutableStateOf("")
         private set
@@ -431,6 +435,7 @@ class DriveScreenState(
             isGlobalSearchActive || searchQuery.isNotBlank() -> searchedFiles.map { DriveListItem.File(it, null) }
             usesFolderStructure -> folderSessionItems { block -> isBlockExpanded(block) }
             libraryView?.isSession == true -> sessionItems { blockId -> isSessionGroupExpanded(blockId) }
+            isTimeGrouped -> timeGroupItems(includeCollapsed = false)
             // 库里的条目散在全盘各处，按作品与分区归拢的是一个目录里的东西，这里照原来的先后平铺；
             // 压缩包里的也平铺、不折叠：在包里多半是挑要解压的几项，折起来的次要文件正是要挑的一部分
             structure == null || (isVirtualPlace && !isLocalPlace && !isDevicePlace && !isLanPlace && importPreviewView == null) -> files.map { DriveListItem.File(it, null) }
@@ -445,10 +450,30 @@ class DriveScreenState(
         }
     }
 
+    /** 普通目录里按添加时间分组；搜索、资料库与压缩包仍保持平铺。 */
+    private val isTimeGrouped: Boolean by derivedStateOf {
+        groupMode == DriveGroupMode.ADDED_TIME && !isSearching && libraryView == null &&
+            archiveView == null && !usesFolderStructure
+    }
+
+    private fun timeGroupItems(includeCollapsed: Boolean): List<DriveListItem> {
+        val structure = currentAnalysis
+        val hideFolded = isFoldingActive && !showAllFilesTemporarily
+        return buildTimeGroupItems(
+            files = filterDriveFiles(files, structure?.foldedIds.orEmpty(), enabled = hideFolded, revealAll = false),
+            views = if (isNameParsing) structure?.views.orEmpty() else emptyMap(),
+            createdAtMillis = createdAtMillis,
+            foldersFirst = foldersFirst,
+            ascending = sortOrder == PikoFileSortOrder.TIME_ASC,
+            isExpanded = { blockId -> includeCollapsed || (expandedSections[expandKey(blockId)] ?: true) },
+        )
+    }
+
     /** 眼前按作品与分区排：不在搜索、不在库或压缩包里、解析开着、未按时长排序且认出了作品。 */
     private val isStructured: Boolean by derivedStateOf {
         val structure = currentAnalysis
-        !isSearching && (!isVirtualPlace || isLocalPlace || isDevicePlace || isLanPlace || importPreviewView != null) && isNameParsing && foldersFirst &&
+        groupMode == DriveGroupMode.WORK &&
+            !isSearching && (!isVirtualPlace || isLocalPlace || isDevicePlace || isLanPlace || importPreviewView != null) && isNameParsing && foldersFirst &&
             sortOrder != PikoFileSortOrder.DURATION_DESC && sortOrder != PikoFileSortOrder.DURATION_ASC &&
             structure != null && structure.blocks.isNotEmpty()
     }
@@ -463,6 +488,7 @@ class DriveScreenState(
     private val fileRows: List<DriveListItem.File> by derivedStateOf {
         val structure = currentAnalysis
         val rows = when {
+            isTimeGrouped -> timeGroupItems(includeCollapsed = true)
             isStructured && structure != null -> buildDriveItems(files, structure, isFoldingActive && !showAllFilesTemporarily) { true }
             !isSearching && usesFolderStructure -> folderSessionItems { true }
             !isSearching && libraryView?.isSession == true -> sessionItems { true }
@@ -579,6 +605,15 @@ class DriveScreenState(
         }
         scope.launch {
             preferences.nameParsingFlow.collect { isNameParsing = it }
+        }
+        scope.launch {
+            preferences.driveGroupModeFlow.collect { groupMode = DriveGroupMode.of(it) }
+        }
+        scope.launch {
+            snapshotFlow { files }.collectLatest { list ->
+                val times = withContext(Dispatchers.Default) { driveRepo.originalCreatedAtMillis(list) }
+                if (files === list) createdAtMillis = times
+            }
         }
         scope.launch {
             preferences.foldersFirstFlow.collect { enabled -> applyFoldersFirst(enabled) }
@@ -1577,6 +1612,12 @@ class DriveScreenState(
         } else if (loadedFolderId != activeFolderId || archiveView != null || libraryView?.isSession == true) {
             load()
         }
+    }
+
+    fun changeGroupMode(mode: DriveGroupMode) {
+        if (groupMode == mode) return
+        groupMode = mode
+        scope.launch { preferences.setDriveGroupMode(mode.name) }
     }
 
     fun updateFoldersFirst(enabled: Boolean) {
