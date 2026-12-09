@@ -582,8 +582,10 @@ class PlayerScreenState(
             val processed = runCatching { backend.captureFrame(includeEffects = true) }.getOrNull()
             if (!released) {
                 if (original != null) frameSnapshot = original
-                if (original != null && processed != null) {
-                    comparisonFrames = PlayerFramePair(original, processed)
+                val left = original ?: comparisonFrames?.original ?: processed
+                val right = processed ?: comparisonFrames?.processed ?: original
+                if (left != null && right != null) {
+                    comparisonFrames = PlayerFramePair(left, right)
                 } else {
                     comparisonFailed = true
                 }

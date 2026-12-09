@@ -96,19 +96,11 @@ object MpvEffectsShader {
         return buildString(8192) {
             if (uniformParams) {
                 append(paramDeclarations(input))
-                append("\n")
-                append("void piko_load_params() {}\n\n")
             } else {
                 append(textureBlock(input))
                 append("\n")
-                append(paramGlobals())
-                append("\n")
-                append(textureDecode())
-                append("\n")
             }
-            append(helpers(passWidth))
-            append("\n")
-            append(compositePass(beauty, passWidth, passHeight))
+            append(compositePass(beauty, passWidth, passHeight, uniformParams))
         }
     }
 
@@ -177,8 +169,8 @@ object MpvEffectsShader {
         append("\n\nvoid piko_load_params() {\n")
         repeat(usedTexels) { texel ->
             val u = (texel + 0.5f) / TEXTURE_WIDTH
-            append("    vec4 t").append(texel).append(" = texture(").append(TEXTURE_NAME)
-            append(", vec2(").append(format(u)).append(", 0.5));\n")
+            append("    vec4 t").append(texel).append(" = ").append(TEXTURE_NAME)
+            append("_tex(vec2(").append(format(u)).append(", 0.5));\n")
         }
         params.forEachIndexed { index, spec ->
             val texel = index / 2
@@ -242,12 +234,26 @@ object MpvEffectsShader {
         beauty: Boolean,
         passWidth: Int?,
         passHeight: Int?,
+        uniformParams: Boolean,
     ): String = buildString {
         append("//!HOOK MAINPRESUB\n")
         append("//!BIND HOOKED\n")
+        if (!uniformParams) {
+            append("//!BIND ").append(TEXTURE_NAME).append('\n')
+        }
         append(outputSizeLines(passWidth, passHeight))
         append("//!DESC Piko color grade")
         if (beauty) append(" + beauty")
+        append('\n')
+        if (uniformParams) {
+            append("void piko_load_params() {}\n\n")
+        } else {
+            append(paramGlobals())
+            append('\n')
+            append(textureDecode())
+            append('\n')
+        }
+        append(helpers(passWidth))
         append('\n')
         append(
             """

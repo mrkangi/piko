@@ -538,6 +538,11 @@ internal class MpvPlaybackBackend(
                         try {
                             // video 模式不带字幕与 OSD；screenshot-sw=yes 不带用户着色器，拿到的是原片。
                             mpv.command(arrayOf("no-osd", "screenshot-to-file", file.absolutePath, "video"))
+                            if (!file.exists() || file.length() <= 0L) {
+                                // hwdec=mediacodec 下 screenshot-sw=yes 可能失败，回退 GPU 截图保底。
+                                runCatching { mpv.setPropertyString("screenshot-sw", "no") }
+                                mpv.command(arrayOf("no-osd", "screenshot-to-file", file.absolutePath, "video"))
+                            }
                         } finally {
                             runCatching { mpv.setPropertyString("screenshot-sw", oldSw ?: "no") }
                             runCatching { mpv.setPropertyString("screenshot-format", oldFormat ?: "jpg") }
@@ -694,24 +699,10 @@ internal class MpvPlaybackBackend(
         if (!wantShader) {
             effectsStatus = VideoEffectsStatus.Off
             removeFxShader()
-            if (fxVoRequested && !currentVrMode.enabled) {
-                if (!vrUniformUnavailable) mpv.setPropertyString("vo", VIDEO_OUTPUT)
-                fxVoRequested = false
-            }
-            if (currentVrMode.enabled) fxVoRequested = false
+            fxVoRequested = false
             return
         }
-        // 优先 gpu-next：滑块只更新 uniform。VR 自己管 vo 时不要抢。
         val observedVo = vrObservedVo ?: runCatching { mpv.getPropertyString("current-vo") }.getOrNull()
-        // VR 已经把 vo 切到 gpu-next 时，效果也依赖它；标记下来，退出 VR 时不要把 vo 收回 gpu。
-        if (currentVrMode.enabled && vrVoRequested && observedVo == "gpu-next") {
-            fxVoRequested = true
-        }
-        if (!vrUniformUnavailable && observedVo != "gpu-next" && !fxVoRequested && !currentVrMode.enabled) {
-            mpv.setPropertyString("vo", VR_VIDEO_OUTPUT)
-            fxVoRequested = true
-            return
-        }
         val transport = if (observedVo == "gpu-next" && !vrUniformUnavailable && !fxUniformUnavailable) {
             FxTransport.Params
         } else {
