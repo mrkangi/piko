@@ -157,7 +157,6 @@ internal class MpvPlaybackBackend(
     @Volatile private var fxVoRequested = false
     @Volatile private var hdrVideo = false
     @Volatile private var fxUniformUnavailable = false
-    @Volatile private var lastFrameFile: File? = null
     private val effectsApplyQueue = EffectsApplyQueue(
         execute = { task -> onMpv(task) },
         stopped = { released || destroyed },
@@ -561,13 +560,7 @@ internal class MpvPlaybackBackend(
                 waited++
             }
             val snapshot = if (file.length() > 0L) frameSnapshotOf(file, maxWidth) else null
-            if (snapshot != null) {
-                val previous = lastFrameFile
-                lastFrameFile = file
-                if (previous != null && previous != file) previous.delete()
-            } else {
-                file.delete()
-            }
+            if (snapshot == null) file.delete()
             snapshot
         }
     }
@@ -1427,9 +1420,12 @@ internal class MpvPlaybackBackend(
     private fun cleanupFrameFiles(dir: File) {
         runCatching {
             val cutoff = System.currentTimeMillis() - FRAME_FILE_MAX_AGE_MILLIS
-            dir.listFiles { file ->
-                file.isFile && file.name.startsWith(FRAME_FILE_PREFIX) && file.lastModified() < cutoff
-            }?.forEach { it.delete() }
+            val files = dir.listFiles { file ->
+                file.isFile && file.name.startsWith(FRAME_FILE_PREFIX)
+            }?.sortedByDescending { it.lastModified() }.orEmpty()
+            files.forEachIndexed { index, file ->
+                if (index >= 8 || file.lastModified() < cutoff) file.delete()
+            }
         }
     }
 

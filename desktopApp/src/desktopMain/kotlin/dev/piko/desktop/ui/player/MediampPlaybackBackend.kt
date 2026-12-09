@@ -134,7 +134,6 @@ internal class MediampPlaybackBackend(
     private var fxQuality: BeautyQuality? = null
     private var fxPassSize: Pair<Int, Int>? = null
     @Volatile private var hdrVideo = false
-    @Volatile private var lastFrameFile: File? = null
     private val shaderChainLock = Any()
 
     // 预览播放器按实测码率调整解复用缓存，见 PlaybackBuffering
@@ -650,13 +649,7 @@ internal class MediampPlaybackBackend(
                 waited++
             }
             val snapshot = if (file.length() > 0L) frameSnapshotOf(file, maxWidth) else null
-            if (snapshot != null) {
-                val previous = lastFrameFile
-                lastFrameFile = file
-                if (previous != null && previous != file) previous.delete()
-            } else {
-                file.delete()
-            }
+            if (snapshot == null) file.delete()
             snapshot
         }
     }
@@ -829,9 +822,12 @@ internal class MediampPlaybackBackend(
     private fun cleanupFrameFiles(dir: File) {
         runCatching {
             val cutoff = System.currentTimeMillis() - FRAME_FILE_MAX_AGE_MILLIS
-            dir.listFiles { file ->
-                file.isFile && file.name.startsWith(FRAME_FILE_PREFIX) && file.lastModified() < cutoff
-            }?.forEach { it.delete() }
+            val files = dir.listFiles { file ->
+                file.isFile && file.name.startsWith(FRAME_FILE_PREFIX)
+            }?.sortedByDescending { it.lastModified() }.orEmpty()
+            files.forEachIndexed { index, file ->
+                if (index >= 8 || file.lastModified() < cutoff) file.delete()
+            }
         }
     }
 

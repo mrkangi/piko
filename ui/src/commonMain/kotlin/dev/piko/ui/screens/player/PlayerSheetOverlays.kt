@@ -109,10 +109,22 @@ internal fun PlayerSheetsOverlay(
     onPickDriveSubtitle: ((FileStat) -> Unit)?,
     playbackStats: (() -> List<PlaybackStatsSection>)?,
 ) {
+    var abVisible by remember { mutableStateOf(false) }
     PlayerSheetHost(
         sheet = openSheet,
         isLandscape = isLandscape,
         onDismiss = onDismiss,
+        floatingDock = if (openSheet == PlayerSheet.Picture && abVisible) {
+            {
+                ComparisonDock(
+                    frames = comparisonFrames,
+                    loading = comparisonLoading,
+                    failed = comparisonFailed,
+                    isLandscape = isLandscape,
+                    onRefresh = onRefreshComparison,
+                )
+            }
+        } else null,
     ) { sheet ->
         when (sheet) {
             PlayerSheet.Episodes -> EpisodePanel(
@@ -169,12 +181,12 @@ internal fun PlayerSheetsOverlay(
                     effects = effects,
                     status = videoEffectsStatus,
                     frameSnapshot = frameSnapshot,
-                    comparisonFrames = comparisonFrames,
-                    comparisonLoading = comparisonLoading,
-                    comparisonFailed = comparisonFailed,
+                    abVisible = abVisible,
+                    onAbVisibleChange = { abVisible = it },
                     onComparisonVisible = onComparisonVisible,
-                    onRefreshComparison = onRefreshComparison,
                     onChange = onVideoEffectsChange,
+                    showCloseButton = !isLandscape,
+                    onDismiss = onDismiss,
                 )
             }
             PlayerSheet.Tracks -> TracksPanel(

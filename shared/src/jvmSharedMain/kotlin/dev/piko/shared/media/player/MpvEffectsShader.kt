@@ -229,19 +229,12 @@ object MpvEffectsShader {
             return clamp(max(skin, fallback), 0.0, 1.0);
         }
 
-        float piko_edge() {
-            float s = piko_scale();
-            float l00 = piko_luma(HOOKED_texOff(vec2(-s, -s)).rgb);
-            float l01 = piko_luma(HOOKED_texOff(vec2(0.0, -s)).rgb);
-            float l02 = piko_luma(HOOKED_texOff(vec2(s, -s)).rgb);
-            float l10 = piko_luma(HOOKED_texOff(vec2(-s, 0.0)).rgb);
-            float l12 = piko_luma(HOOKED_texOff(vec2(s, 0.0)).rgb);
-            float l20 = piko_luma(HOOKED_texOff(vec2(-s, s)).rgb);
-            float l21 = piko_luma(HOOKED_texOff(vec2(0.0, s)).rgb);
-            float l22 = piko_luma(HOOKED_texOff(vec2(s, s)).rgb);
-            float gx = (l02 + 2.0 * l12 + l22) - (l00 + 2.0 * l10 + l20);
-            float gy = (l20 + 2.0 * l21 + l22) - (l00 + 2.0 * l01 + l02);
-            return clamp(sqrt(gx * gx + gy * gy) * 4.0, 0.0, 1.0);
+        vec3 piko_bilateral_sample(vec2 off, float luma0, float inv_two_sigma2, inout float wsum) {
+            vec3 s = HOOKED_texOff(off).rgb;
+            float dl = piko_luma(s) - luma0;
+            float w = exp(-(dl * dl) * inv_two_sigma2);
+            wsum += w;
+            return s * w;
         }
     """.trimIndent()
 
@@ -278,34 +271,36 @@ object MpvEffectsShader {
         if (beauty) {
             append(
                 """
+                    vec3 beauty_base = c;
                     float s = piko_scale();
-                    float r1 = 4.0 * s;
-                    vec3 low1 = (
-                        HOOKED_texOff(vec2(0.0, 0.0)).rgb * 0.40 +
-                        (HOOKED_texOff(vec2(r1, 0.0)) + HOOKED_texOff(vec2(-r1, 0.0)) +
-                         HOOKED_texOff(vec2(0.0, r1)) + HOOKED_texOff(vec2(0.0, -r1))).rgb * 0.15
-                    );
-                    float r2 = 14.0 * s;
-                    vec3 low2 = (
-                        HOOKED_texOff(vec2(0.0, 0.0)).rgb * 0.20 +
-                        (HOOKED_texOff(vec2(r2, 0.0)) + HOOKED_texOff(vec2(-r2, 0.0)) +
-                         HOOKED_texOff(vec2(0.0, r2)) + HOOKED_texOff(vec2(0.0, -r2))).rgb * 0.12 +
-                        (HOOKED_texOff(vec2(r2, r2)) + HOOKED_texOff(vec2(-r2, r2)) +
-                         HOOKED_texOff(vec2(r2, -r2)) + HOOKED_texOff(vec2(-r2, -r2))).rgb * 0.08
-                    );
-                    vec3 low = mix(low1, low2, 0.65);
+                    float luma0 = piko_luma(c0);
+                    float sigma = mix(0.06, 0.18, piko_beauty_smooth);
+                    float inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma);
+                    float wsum = 1.0;
+                    vec3 acc = beauty_base;
+                    float r1 = 2.5 * s;
+                    float r2 = 6.0 * s;
+                    float r3 = 11.0 * s;
+                    acc += piko_bilateral_sample(vec2(r1, 0.0), luma0, inv_two_sigma2, wsum);
+                    acc += piko_bilateral_sample(vec2(-r1, 0.0), luma0, inv_two_sigma2, wsum);
+                    acc += piko_bilateral_sample(vec2(0.0, r1), luma0, inv_two_sigma2, wsum);
+                    acc += piko_bilateral_sample(vec2(0.0, -r1), luma0, inv_two_sigma2, wsum);
+                    acc += piko_bilateral_sample(vec2(r2, r2), luma0, inv_two_sigma2, wsum);
+                    acc += piko_bilateral_sample(vec2(-r2, r2), luma0, inv_two_sigma2, wsum);
+                    acc += piko_bilateral_sample(vec2(r2, -r2), luma0, inv_two_sigma2, wsum);
+                    acc += piko_bilateral_sample(vec2(-r2, -r2), luma0, inv_two_sigma2, wsum);
+                    acc += piko_bilateral_sample(vec2(r3, 0.0), luma0, inv_two_sigma2, wsum);
+                    acc += piko_bilateral_sample(vec2(-r3, 0.0), luma0, inv_two_sigma2, wsum);
+                    acc += piko_bilateral_sample(vec2(0.0, r3), luma0, inv_two_sigma2, wsum);
+                    acc += piko_bilateral_sample(vec2(0.0, -r3), luma0, inv_two_sigma2, wsum);
+                    vec3 smoothed = acc / wsum;
                     float mask = piko_skin_mask(c0);
-                    float edge = piko_edge();
-                    float atten = clamp(
-                        mask * (1.0 - edge * 0.7) * (0.35 + 0.65 * piko_beauty_smooth),
-                        0.0,
-                        0.92
-                    );
-                    c = mix(c0, low, atten);
-                    float white_gamma = 1.0 + (0.45 - 1.0) * piko_beauty_whiten;
-                    vec3 lifted = pow(max(c, vec3(0.0)), vec3(white_gamma));
-                    c = mix(c, lifted, mask * piko_beauty_whiten * 0.9);
-                    c += vec3(0.10, 0.015, 0.04) * piko_beauty_rosy * mask;
+                    float smooth_mix = clamp(mask * piko_beauty_smooth * 0.92, 0.0, 0.92);
+                    c = mix(beauty_base, smoothed, smooth_mix);
+                    vec3 lifted = pow(max(c, vec3(0.0)), vec3(0.68)) * vec3(1.02, 1.03, 1.05);
+                    c = mix(c, lifted, clamp(mask * piko_beauty_whiten * 0.75, 0.0, 0.85));
+                    float rosy_mid = smoothstep(0.12, 0.40, piko_luma(c)) * (1.0 - smoothstep(0.78, 0.96, piko_luma(c)));
+                    c += vec3(0.14, -0.02, 0.03) * piko_beauty_rosy * mask * rosy_mid;
                 """.trimIndent(),
             )
             append('\n')

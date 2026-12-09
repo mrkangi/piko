@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Piko 播放器 — 调色与美颜 UI 重构预览</title>
+  <style>
+    :root {
+      --primary: #B3C7ED;
+      --on-primary: #1B304F;
+      --primary-container: #3F5373;
+      --on-primary-container: #D8E2FF;
+      --surface-container-low: #111318;
+      --surface-container: #1D2026;
+      --surface-container-high: #282A2F;
+      --on-surface: #E2E2E9;
+      --on-surface-variant: #C4C6D0;
+      --outline-variant: #44474E;
+    }
+
+    * { box-sizing: border-box; user-select: none; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #08090c;
+      color: var(--on-surface);
+      font-family: "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 16px;
+      gap: 14px;
+    }
+
+    .toolbar {
+      width: 100%;
+      max-width: 1200px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--surface-container-low);
+      border: 1px solid var(--outline-variant);
+      border-radius: 14px;
+      padding: 10px 16px;
+    }
+    .toolbar-title {
+      font-size: 14px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+    }
+    .mode-switch {
+      display: flex;
+      gap: 6px;
+      background: var(--surface-container);
+      padding: 4px;
+      border-radius: 10px;
+    }
+    .mode-btn {
+      border: 0;
+      background: transparent;
+      color: var(--on-surface-variant);
+      font-size: 12px;
+      padding: 6px 12px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .mode-btn.active {
+      background: var(--primary);
+      color: var(--on-primary);
+      font-weight: 600;
+    }
+
+    .stage-wrap {
+      width: 100%;
+      max-width: 1200px;
+      display: flex;
+      justify-content: center;
+    }
+
+    /* 真实宽屏 16:9 / 竖屏 9:18 布局，使用 flex 分栏，互不遮挡、互不挤压 */
+    .player-stage {
+      display: flex;
+      background: #000;
+      border-radius: 18px;
+      overflow: hidden;
+      border: 1px solid var(--outline-variant);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.7);
+    }
+    .player-stage.landscape {
+      width: 100%;
+      max-width: 1200px;
+      aspect-ratio: 16 / 9;
+      flex-direction: row;
+    }
+    .player-stage.portrait {
+      width: 390px;
+      height: 780px;
+      flex-direction: column;
+    }
+
+    /* 左侧 / 上方：主视频区 + 可选停靠在视频下方的 A/B 条 */
+    .media-column {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: #000;
+      position: relative;
+    }
+
+    .player-topbar {
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 46px;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: linear-gradient(to bottom, rgba(0,0,0,0.65), transparent);
+      font-size: 13px;
+      z-index: 2;
+      pointer-events: none;
+    }
+
+    .video-viewport {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 10px;
+    }
+    .mock-video {
+      width: 100%;
+      height: 100%;
+      max-width: 100%;
+      max-height: 100%;
+      aspect-ratio: 16 / 9;
+      object-fit: contain;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: filter 0.1s linear;
+    }
+    .mock-video svg {
+      max-width: 100%;
+      max-height: 100%;
+      aspect-ratio: 16 / 9;
+      border-radius: 6px;
+      display: block;
+    }
+
+    /* A/B 双窗条：停靠在主视频下方黑边区，既不挡视频，也不挤占右侧/底部面板 */
+    .ab-dock {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 8px 14px 10px;
+      background: #0b0c10;
+      border-top: 1px solid rgba(255,255,255,0.08);
+      flex-shrink: 0;
+    }
+    .ab-dock.visible { display: flex; }
+    .ab-thumb {
+      height: 82px;
+      aspect-ratio: 16 / 9;
+      border-radius: 8px;
+      overflow: hidden;
+      position: relative;
+      border: 1px solid var(--outline-variant);
+      background: #000;
+    }
+    .player-stage.portrait .ab-thumb {
+      height: 68px;
+    }
+    .ab-thumb svg { width: 100%; height: 100%; display: block; }
+    .ab-label {
+      position: absolute;
+      top: 4px; left: 4px;
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(0,0,0,0.7);
+      color: #fff;
+    }
+    .ab-refresh-btn {
+      border: 1px solid var(--outline-variant);
+      background: var(--surface-container);
+      color: var(--on-surface);
+      font-size: 11.5px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    /* 面板：横屏右侧 310px，竖屏底部 320px，无全屏暗色遮罩 */
+    .sheet {
+      background: var(--surface-container-low);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+    .player-stage.landscape .sheet {
+      width: 310px;
+      height: 100%;
+      border-left: 1px solid rgba(255,255,255,0.08);
+    }
+    .player-stage.portrait .sheet {
+      width: 100%;
+      height: 320px;
+      border-top: 1px solid rgba(255,255,255,0.08);
+      border-radius: 20px 20px 0 0;
+    }
+
+    .sheet-header {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 12px 14px 10px;
+      border-bottom: 1px solid rgba(255,255,255,0.07);
+    }
+    .sheet-title {
+      font-size: 16px;
+      font-weight: 600;
+      margin-right: 2px;
+    }
+    .status-chip {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: var(--surface-container-high);
+      color: var(--on-surface-variant);
+      border: 0;
+      cursor: pointer;
+    }
+    .status-chip.on {
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+    }
+    .spacer { flex: 1; }
+    .m3-btn {
+      border: 0;
+      background: var(--surface-container-high);
+      color: var(--on-surface);
+      font-size: 11px;
+      padding: 5px 8px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .m3-btn.active {
+      background: var(--primary);
+      color: var(--on-primary);
+      font-weight: 600;
+    }
+
+    .seg-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      padding: 10px 14px 6px;
+    }
+    .seg-tab {
+      border: 1px solid var(--outline-variant);
+      background: transparent;
+      color: var(--on-surface-variant);
+      font-size: 12.5px;
+      padding: 6px 0;
+      border-radius: 10px;
+      cursor: pointer;
+      font-weight: 500;
+    }
+    .seg-tab.active {
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      border-color: transparent;
+      font-weight: 600;
+    }
+
+    .sheet-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px 14px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .sheet-body::-webkit-scrollbar { width: 4px; }
+    .sheet-body::-webkit-scrollbar-thumb { background: var(--outline-variant); border-radius: 4px; }
+
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+    .preset-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+    }
+    .preset-img {
+      width: 100%;
+      aspect-ratio: 16 / 10;
+      border-radius: 8px;
+      border: 2px solid transparent;
+    }
+    .preset-item.active .preset-img { border-color: var(--primary); }
+    .preset-txt { font-size: 11px; color: var(--on-surface-variant); }
+    .preset-item.active .preset-txt { color: var(--primary); font-weight: 600; }
+
+    .slider-item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .slider-top {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12.5px;
+    }
+    .slider-val {
+      color: var(--primary);
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+    }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--primary);
+      cursor: pointer;
+    }
+
+    .rec-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: var(--surface-container);
+      font-size: 12px;
+      color: var(--on-surface-variant);
+    }
+    .tonal-btn {
+      border: 0;
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    .group-pills {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .chip {
+      border: 1px solid var(--outline-variant);
+      background: transparent;
+      color: var(--on-surface-variant);
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .chip.active {
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      border-color: transparent;
+      font-weight: 600;
+    }
+
+    .beauty-chips {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <div class="toolbar-title">
+      <span>Piko 现有播放器 UI · 画面面板重构预览</span>
+      <span class="badge">分栏无遮挡 · A/B 独立停靠</span>
+    </div>
+    <div class="mode-switch">
+      <button class="mode-btn active" onclick="setLayout('landscape', this)">横屏 (16:9 宽屏)</button>
+      <button class="mode-btn" onclick="setLayout('portrait', this)">竖屏 (手机)</button>
+    </div>
+  </div>
+
+  <div class="stage-wrap">
+    <div id="stage" class="player-stage landscape">
+      <div class="media-column">
+        <div class="player-topbar">
+          <span>←</span>
+          <span style="font-weight:500;">示例视频.mp4</span>
+        </div>
+
+        <div class="video-viewport">
+          <div id="mockVideo" class="mock-video">
+            <svg viewBox="0 0 640 360" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#2c3e5e"/>
+                  <stop offset="55%" stop-color="#7c5c78"/>
+                  <stop offset="100%" stop-color="#d99b78"/>
+                </linearGradient>
+                <radialGradient id="face" cx="45%" cy="38%" r="55%">
+                  <stop offset="0%" stop-color="#f7d5c2"/>
+                  <stop offset="70%" stop-color="#dfb198"/>
+                  <stop offset="100%" stop-color="#c48f76"/>
+                </radialGradient>
+              </defs>
+              <rect width="640" height="360" fill="url(#bg)"/>
+              <circle cx="520" cy="88" r="36" fill="#ffd9a0" opacity="0.75"/>
+              <path d="M0 290 Q180 230 360 275 T640 250 L640 360 L0 360 Z" fill="#1e2433" opacity="0.85"/>
+              <ellipse cx="320" cy="175" rx="68" ry="82" fill="url(#face)"/>
+              <path d="M248 165 C248 92, 392 92, 392 165 C382 120, 258 120, 248 165 Z" fill="#231c24"/>
+              <circle cx="294" cy="172" r="6" fill="#231c24"/>
+              <circle cx="346" cy="172" r="6" fill="#231c24"/>
+              <path d="M304 214 Q320 226 336 214" stroke="#b96d68" stroke-width="4" fill="none" stroke-linecap="round"/>
+              <path d="M220 360 C230 272, 410 272, 420 360 Z" fill="#29354d"/>
+            </svg>
+          </div>
+        </div>
+
+        <!-- A/B 双窗独立停靠在视频下方（不遮挡视频，也不挤占面板滑块区） -->
+        <div id="abDock" class="ab-dock">
+          <div class="ab-thumb">
+            <svg viewBox="0 0 160 90" xmlns="http://www.w3.org/2000/svg">
+              <rect width="160" height="90" fill="#3a4c6e"/>
+              <circle cx="80" cy="46" r="18" fill="#e0b59c"/>
+              <path d="M52 90 C56 68, 104 68, 108 90 Z" fill="#2c3e50"/>
+            </svg>
+            <span class="ab-label">原片</span>
+          </div>
+          <div class="ab-thumb">
+            <svg id="abRight" viewBox="0 0 160 90" xmlns="http://www.w3.org/2000/svg">
+              <rect width="160" height="90" fill="#3a4c6e"/>
+              <circle cx="80" cy="46" r="18" fill="#e0b59c"/>
+              <path d="M52 90 C56 68, 104 68, 108 90 Z" fill="#2c3e50"/>
+            </svg>
+            <span class="ab-label">当前效果</span>
+          </div>
+          <button class="ab-refresh-btn" onclick="this.textContent='更新中';setTimeout(()=>this.textContent='刷新',300)">刷新</button>
+        </div>
+      </div>
+
+      <aside class="sheet">
+        <div class="sheet-header">
+          <span class="sheet-title">画面</span>
+          <button id="powerChip" class="status-chip on" onclick="togglePower()">开启</button>
+          <div class="spacer"></div>
+          <button id="holdBtn" class="m3-btn"
+            onmousedown="holdCompare(true)" onmouseup="holdCompare(false)" onmouseleave="holdCompare(false)"
+            ontouchstart="holdCompare(true)" ontouchend="holdCompare(false)">对比原片</button>
+          <button id="abBtn" class="m3-btn" onclick="toggleAb()">A/B</button>
+          <button class="m3-btn" onclick="resetAll()">重置</button>
+        </div>
+
+        <div class="seg-tabs">
+          <button class="seg-tab active" onclick="switchTab('looks', this)">风格</button>
+          <button class="seg-tab" onclick="switchTab('color', this)">调色</button>
+          <button class="seg-tab" onclick="switchTab('beauty', this)">美颜</button>
+        </div>
+
+        <div id="tab-looks" class="sheet-body">
+          <div class="preset-grid">
+            <div class="preset-item" onclick="pickPreset('原片', this)">
+              <div class="preset-img" style="background:linear-gradient(135deg,#3a4c6e,#d49b7e)"></div>
+              <span class="preset-txt">原片</span>
+            </div>
+            <div class="preset-item active" onclick="pickPreset('通透', this)">
+              <div class="preset-img" style="background:linear-gradient(135deg,#4f73a8,#f0b394)"></div>
+              <span class="preset-txt">通透</span>
+            </div>
+            <div class="preset-item" onclick="pickPreset('电影', this)">
+              <div class="preset-img" style="background:linear-gradient(135deg,#1d4a57,#c88b5a)"></div>
+              <span class="preset-txt">电影</span>
+            </div>
+            <div class="preset-item" onclick="pickPreset('夜景', this)">
+              <div class="preset-img" style="background:linear-gradient(135deg,#252e4f,#7b88c9)"></div>
+              <span class="preset-txt">夜景</span>
+            </div>
+          </div>
+
+          <div class="slider-item">
+            <div class="slider-top"><span>风格强度</span><span id="v-int" class="slider-val">75%</span></div>
+            <input id="s-int" type="range" min="0" max="100" value="75" oninput="render()" />
+          </div>
+
+          <div class="rec-bar">
+            <span>按当前画面亮度推荐 80%</span>
+            <button class="tonal-btn" onclick="document.getElementById('s-int').value=80;render()">采用</button>
+          </div>
+        </div>
+
+        <div id="tab-color" class="sheet-body" style="display:none;">
+          <div class="group-pills">
+            <button class="chip active" onclick="switchGroup('basic', this)">基础</button>
+            <button class="chip" onclick="switchGroup('tone', this)">色彩</button>
+            <button class="chip" onclick="switchGroup('light', this)">光影</button>
+            <button class="chip" onclick="switchGroup('texture', this)">质感</button>
+          </div>
+
+          <div id="g-basic" class="cg" style="display:flex;flex-direction:column;gap:10px;">
+            <div class="slider-item">
+              <div class="slider-top"><span>亮度</span><span id="v-bri" class="slider-val">0%</span></div>
+              <input id="s-bri" type="range" min="-50" max="50" value="0" oninput="render()" />
+            </div>
+            <div class="slider-item">
+              <div class="slider-top"><span>对比度</span><span id="v-con" class="slider-val">+8%</span></div>
+              <input id="s-con" type="range" min="-50" max="50" value="8" oninput="render()" />
+            </div>
+            <div class="slider-item">
+              <div class="slider-top"><span>饱和度</span><span id="v-sat" class="slider-val">+10%</span></div>
+              <input id="s-sat" type="range" min="-50" max="50" value="10" oninput="render()" />
+            </div>
+          </div>
+
+          <div id="g-tone" class="cg" style="display:none;flex-direction:column;gap:10px;">
+            <div class="slider-item"><div class="slider-top"><span>色温</span><span class="slider-val">0%</span></div><input type="range" min="-50" max="50" value="0" /></div>
+            <div class="slider-item"><div class="slider-top"><span>色调</span><span class="slider-val">0%</span></div><input type="range" min="-50" max="50" value="0" /></div>
+            <div class="slider-item"><div class="slider-top"><span>自然饱和度</span><span class="slider-val">+12%</span></div><input type="range" min="-50" max="50" value="12" /></div>
+          </div>
+
+          <div id="g-light" class="cg" style="display:none;flex-direction:column;gap:10px;">
+            <div class="slider-item"><div class="slider-top"><span>阴影提亮</span><span class="slider-val">+6%</span></div><input type="range" min="-50" max="50" value="6" /></div>
+            <div class="slider-item"><div class="slider-top"><span>高光增益</span><span class="slider-val">0%</span></div><input type="range" min="-50" max="50" value="0" /></div>
+          </div>
+
+          <div id="g-texture" class="cg" style="display:none;flex-direction:column;gap:10px;">
+            <div class="slider-item"><div class="slider-top"><span>锐化</span><span class="slider-val">15%</span></div><input type="range" min="0" max="100" value="15" /></div>
+            <div class="slider-item"><div class="slider-top"><span>暗角</span><span class="slider-val">0%</span></div><input type="range" min="0" max="100" value="0" /></div>
+            <div class="slider-item"><div class="slider-top"><span>去色带</span><button class="chip active">已开启</button></div></div>
+          </div>
+        </div>
+
+        <div id="tab-beauty" class="sheet-body" style="display:none;">
+          <div class="beauty-chips">
+            <button class="chip" onclick="setBeauty(35,20,15,this)">自然</button>
+            <button class="chip active" onclick="setBeauty(60,40,25,this)">清晰</button>
+            <button class="chip" onclick="setBeauty(80,60,35,this)">通透</button>
+          </div>
+          <div class="slider-item">
+            <div class="slider-top"><span>磨皮</span><span id="v-smo" class="slider-val">60%</span></div>
+            <input id="s-smo" type="range" min="0" max="100" value="60" oninput="render()" />
+          </div>
+          <div class="slider-item">
+            <div class="slider-top"><span>美白</span><span id="v-whi" class="slider-val">40%</span></div>
+            <input id="s-whi" type="range" min="0" max="100" value="40" oninput="render()" />
+          </div>
+          <div class="slider-item">
+            <div class="slider-top"><span>红润</span><span id="v-ros" class="slider-val">25%</span></div>
+            <input id="s-ros" type="range" min="0" max="100" value="25" oninput="render()" />
+          </div>
+          <div class="group-pills" style="justify-content:space-between;align-items:center;">
+            <span style="font-size:12px;color:var(--on-surface-variant);">画质档位</span>
+            <div style="display:flex;gap:6px;">
+              <button class="chip active" onclick="pickChip(this)">标准</button>
+              <button class="chip" onclick="pickChip(this)">省电 (4K)</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    let on = true, comparing = false, ab = false, preset = '通透';
+    function setLayout(mode, btn) {
+      document.getElementById('stage').className = 'player-stage ' + mode;
+      document.querySelectorAll('.mode-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+    function togglePower() {
+      on = !on;
+      const el = document.getElementById('powerChip');
+      el.classList.toggle('on', on);
+      el.textContent = on ? '开启' : '关闭';
+      render();
+    }
+    function holdCompare(down) {
+      comparing = down;
+      document.getElementById('holdBtn').classList.toggle('active', down);
+      render();
+    }
+    function toggleAb() {
+      ab = !ab;
+      document.getElementById('abBtn').classList.toggle('active', ab);
+      document.getElementById('abDock').classList.toggle('visible', ab);
+    }
+    function switchTab(id, btn) {
+      ['looks', 'color', 'beauty'].forEach(t => document.getElementById('tab-' + t).style.display = t === id ? 'flex' : 'none');
+      document.querySelectorAll('.seg-tab').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+    function switchGroup(id, btn) {
+      ['basic', 'tone', 'light', 'texture'].forEach(g => document.getElementById('g-' + g).style.display = g === id ? 'flex' : 'none');
+      btn.parentElement.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+      btn.classList.add('active');
+    }
+    function pickPreset(name, el) {
+      preset = name;
+      document.querySelectorAll('.preset-item').forEach(x => x.classList.remove('active'));
+      el.classList.add('active');
+      render();
+    }
+    function setBeauty(a, b, c, btn) {
+      document.getElementById('s-smo').value = a;
+      document.getElementById('s-whi').value = b;
+      document.getElementById('s-ros').value = c;
+      btn.parentElement.querySelectorAll('.chip').forEach(x => x.classList.remove('active'));
+      btn.classList.add('active');
+      render();
+    }
+    function pickChip(btn) {
+      btn.parentElement.querySelectorAll('.chip').forEach(x => x.classList.remove('active'));
+      btn.classList.add('active');
+    }
+    function resetAll() {
+      document.getElementById('s-int').value = 75;
+      document.getElementById('s-bri').value = 0;
+      document.getElementById('s-con').value = 0;
+      document.getElementById('s-sat').value = 0;
+      document.getElementById('s-smo').value = 0;
+      document.getElementById('s-whi').value = 0;
+      document.getElementById('s-ros').value = 0;
+      render();
+    }
+    function render() {
+      const i = +document.getElementById('s-int').value;
+      const b = +document.getElementById('s-bri').value;
+      const c = +document.getElementById('s-con').value;
+      const s = +document.getElementById('s-sat').value;
+      const sm = +document.getElementById('s-smo').value;
+      const wh = +document.getElementById('s-whi').value;
+      const ro = +document.getElementById('s-ros').value;
+      document.getElementById('v-int').textContent = i + '%';
+      document.getElementById('v-bri').textContent = (b > 0 ? '+' : '') + b + '%';
+      document.getElementById('v-con').textContent = (c > 0 ? '+' : '') + c + '%';
+      document.getElementById('v-sat').textContent = (s > 0 ? '+' : '') + s + '%';
+      document.getElementById('v-smo').textContent = sm + '%';
+      document.getElementById('v-whi').textContent = wh + '%';
+      document.getElementById('v-ros').textContent = ro + '%';
+      const mv = document.getElementById('mockVideo');
+      const ar = document.getElementById('abRight');
+      if (!on || comparing) { mv.style.filter = 'none'; return; }
+      const f = `brightness(${(1 + b/100 + wh/500).toFixed(2)}) contrast(${(1 + c/100 + (preset==='通透'?0.08*i/100:0)).toFixed(2)}) saturate(${(1 + s/100 + (preset==='通透'?0.12*i/100:0)).toFixed(2)}) blur(${(sm/100*0.8).toFixed(2)}px)`;
+      mv.style.filter = f;
+      ar.style.filter = f;
+    }
+    render();
+  </script>
+</body>
+</html>

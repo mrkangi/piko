@@ -134,8 +134,8 @@ class VideoEffectsTest {
         assertEquals(1, source.split("//!HOOK MAINPRESUB").size - 1)
         assertFalse(source.contains("PIKO_FX_BLUR"))
         assertTrue(source.contains("//!SIZE 16 1"))
-        assertTrue(source.contains("HOOKED_texOff(vec2(r2, r2))"))
-        assertTrue(source.contains("HOOKED_texOff(vec2(r1, 0.0))"))
+        assertTrue(source.contains("piko_bilateral_sample(vec2(r2, r2)"))
+        assertTrue(source.contains("piko_bilateral_sample(vec2(r1, 0.0)"))
     }
 
     @Test

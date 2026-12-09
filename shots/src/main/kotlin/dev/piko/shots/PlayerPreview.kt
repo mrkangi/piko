@@ -32,7 +32,14 @@ import androidx.compose.ui.zIndex
 import dev.piko.shared.media.player.MediaTrack
 import dev.piko.shared.media.player.PlaybackStatsSection
 import dev.piko.shared.media.player.PlayerAspectRatio
+import dev.piko.shared.media.player.BeautyState
+import dev.piko.shared.media.player.FrameLumaStats
+import dev.piko.shared.media.player.GradePreset
+import dev.piko.shared.media.player.PlayerFramePair
+import dev.piko.shared.media.player.PlayerFrameSnapshot
 import dev.piko.shared.media.player.PlaylistEntry
+import dev.piko.shared.media.player.VideoEffects
+import dev.piko.shared.media.player.VideoEffectsStatus
 import dev.piko.shared.media.player.VrModeState
 import dev.piko.ui.LocalPikoServices
 import dev.piko.ui.navigation.Screen
@@ -98,6 +105,17 @@ internal fun PlayerPreview(
             var rotation by remember { mutableIntStateOf(0) }
             var subtitle by remember { mutableStateOf<String?>("s1") }
             var vrMode by remember { mutableStateOf(VrModeState(enabled = shot.vr)) }
+            var videoEffects by remember {
+                mutableStateOf(
+                    VideoEffects(
+                        enabled = true,
+                        preset = GradePreset.Vivid,
+                        presetIntensity = 0.75f,
+                        beauty = BeautyState(enabled = true, smooth = 0.6f, whiten = 0.4f, rosy = 0.25f),
+                    ),
+                )
+            }
+            val previewFrameSnapshot = remember { sampleFrameSnapshot() }
             val episodes = remember(request) {
                 if (request == null) playlist(env)
                 else listOf(PlaylistEntry(fileId = request.fileId, name = request.fileName, label = request.fileName,
@@ -139,6 +157,11 @@ internal fun PlayerPreview(
                         playbackSpeed = speed, aspectRatio = PlayerAspectRatio.Fit,
                         vrMode = vrMode,
                         onVrModeChange = { vrMode = it },
+                        videoEffects = videoEffects,
+                        videoEffectsStatus = VideoEffectsStatus.Active,
+                        frameSnapshot = previewFrameSnapshot,
+                        comparisonFrames = previewFrameSnapshot?.let { PlayerFramePair(it, it) },
+                        onVideoEffectsChange = { videoEffects = it },
                         qualityOptions = if (shot.local) emptyList() else listOf("原画", "1080P", "720P"),
                         currentQuality = if (shot.local) null else "原画",
                         errorMessage = shot.error, resumedFromMillis = shot.resumedFromMillis,
@@ -271,6 +294,27 @@ private fun PlayerDetailPreview(
 }
 
 /** 拖动进度截图的样例帧：黄昏山路，避免截图里出现纯色块，便于判断裁切与卡片比例。 */
+private fun sampleFrameSnapshot(): PlayerFrameSnapshot? {
+    val file = runCatching {
+        val temp = java.io.File.createTempFile("piko_shot_frame_", ".png").apply { deleteOnExit() }
+        org.jetbrains.skia.Surface.makeRasterN32Premul(320, 180).use { surface ->
+            val canvas = surface.canvas
+            canvas.clear(0xFF172436.toInt())
+            org.jetbrains.skia.Paint().use { paint ->
+                paint.color = 0xFF2B4566.toInt()
+                canvas.drawRect(org.jetbrains.skia.Rect.makeLTRB(0f, 0f, 320f, 110f), paint)
+                paint.color = 0xFFF0C2A8.toInt()
+                canvas.drawCircle(160f, 88f, 38f, paint)
+            }
+            val bytes = surface.makeImageSnapshot().encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.bytes
+            if (bytes != null) temp.writeBytes(bytes)
+        }
+        temp
+    }.getOrNull() ?: return null
+    val stats = FrameLumaStats.fromLuma(FloatArray(64) { (it % 16) / 20f + 0.12f }) ?: return null
+    return PlayerFrameSnapshot(imageUri = file.absolutePath, stats = stats)
+}
+
 private fun sampleSeekPreview(): SeekPreviewFrame {
     val width = 480
     val height = 270

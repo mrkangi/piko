@@ -737,6 +737,15 @@ private val standardSet: List<Shot> = buildList {
         ),
     )
     addAll(playerShots("player-settings", PlayerShot(playing = false)) { playerPanel("播放设置") })
+    addAll(playerShots("player-picture", PlayerShot(playing = false)) {
+        listOf(Step.Click("画面调整"), Step.MoveTo(Offset(10f, 10f)), Step.Pump(900))
+    })
+    addAll(playerShots("player-picture-ab", PlayerShot(playing = false)) {
+        listOf(Step.Click("画面调整"), Step.MoveTo(Offset(10f, 10f)), Step.Pump(900), Step.Click("A/B"), Step.Pump(900))
+    })
+    addAll(playerShots("player-picture-beauty", PlayerShot(playing = false)) {
+        listOf(Step.Click("画面调整"), Step.MoveTo(Offset(10f, 10f)), Step.Pump(900), Step.Click("美颜"), Step.Pump(900))
+    })
     addAll(playerShots("player-tracks", PlayerShot(playing = false)) { playerPanel("播放设置", "字幕") })
     addAll(playerShots("player-drive-subtitles", PlayerShot(playing = false)) { playerPanel("播放设置", "字幕", "从网盘选择字幕") + listOf(Step.Pump(1_500)) })
     addAll(playerShots("player-stats", PlayerShot(playing = false)) { playerPanel("播放设置", "信息") })
