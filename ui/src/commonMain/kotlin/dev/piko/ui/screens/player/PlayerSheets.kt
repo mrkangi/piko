@@ -1539,7 +1539,7 @@ internal fun ComparisonDock(
                 model = originalModel,
                 label = tr("原片", "Original", "原画", "원본", "原片"),
                 loading = false,
-                failed = false,
+                failed = failed,
                 modifier = Modifier.height(thumbHeight),
             )
             ComparisonWindow(

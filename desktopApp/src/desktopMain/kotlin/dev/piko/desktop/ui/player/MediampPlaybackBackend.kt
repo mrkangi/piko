@@ -624,7 +624,9 @@ internal class MediampPlaybackBackend(
                             runCatching { handle.setPropertyString("screenshot-format", "png") }
                             try {
                                 // video 模式不带字幕与 OSD；screenshot-sw=yes 不带用户着色器，拿到的是原片。
-                                handle.command("no-osd", "screenshot-to-file", file.absolutePath, "video")
+                                runCatching {
+                                    handle.command("no-osd", "screenshot-to-file", file.absolutePath, "video")
+                                }
                                 if (!file.exists() || file.length() <= 0L) {
                                     // vo=libmpv 渲染 API 下 screenshot-sw=no 可能不支持，回退软件截图保底。
                                     runCatching { handle.setPropertyString("screenshot-sw", "yes") }

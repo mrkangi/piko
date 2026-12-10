@@ -537,7 +537,9 @@ internal class MpvPlaybackBackend(
                         runCatching { mpv.setPropertyString("screenshot-format", "png") }
                         try {
                             // video 模式不带字幕与 OSD；screenshot-sw=yes 不带用户着色器，拿到的是原片。
-                            mpv.command(arrayOf("no-osd", "screenshot-to-file", file.absolutePath, "video"))
+                            runCatching {
+                                mpv.command(arrayOf("no-osd", "screenshot-to-file", file.absolutePath, "video"))
+                            }
                             if (!file.exists() || file.length() <= 0L) {
                                 // hwdec=mediacodec 下 screenshot-sw=yes 可能失败，回退 GPU 截图保底。
                                 runCatching { mpv.setPropertyString("screenshot-sw", "no") }

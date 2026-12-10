@@ -169,8 +169,8 @@ object MpvEffectsShader {
         append("\n\nvoid piko_load_params() {\n")
         repeat(usedTexels) { texel ->
             val u = (texel + 0.5f) / TEXTURE_WIDTH
-            append("    vec4 t").append(texel).append(" = ").append(TEXTURE_NAME)
-            append("_tex(vec2(").append(format(u)).append(", 0.5));\n")
+            append("    vec4 t").append(texel).append(" = texture(").append(TEXTURE_NAME)
+            append(", vec2(").append(format(u)).append(", 0.5));\n")
         }
         params.forEachIndexed { index, spec ->
             val texel = index / 2
